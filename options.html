@@ -1,0 +1,211 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <title>代理高级配置</title>
+  <style>
+    body { font-family: -apple-system, "Segoe UI", sans-serif; max-width: 780px; margin: 32px auto; padding: 0 20px; color: #333; }
+    h1 { font-size: 22px; margin-bottom: 8px; }
+    h2 { font-size: 15px; margin: 22px 0 10px; color: #555; }
+    .intro { font-size: 13px; color: #777; line-height: 1.7; margin-bottom: 8px; }
+    .card {
+      background: #f9f9f9; border: 1px solid #e0e0e0; border-radius: 8px;
+      padding: 14px; margin-bottom: 10px;
+    }
+    .rule {
+      background: #f9f9f9; border: 1px solid #e0e0e0; border-radius: 8px;
+      padding: 12px; margin-bottom: 10px;
+    }
+    .row { display: flex; gap: 8px; margin-bottom: 8px; align-items: center; flex-wrap: wrap; }
+    .row label { font-size: 12px; color: #666; }
+    input[type="text"], input[type="number"], input[type="password"], select {
+      padding: 6px 8px; border: 1px solid #ddd; border-radius: 6px; font-size: 13px;
+    }
+    .grow { flex: 1; }
+    .w90 { width: 90px; }
+    .w120 { width: 120px; }
+    button { padding: 6px 12px; border: none; border-radius: 6px; background: #1a73e8; color: #fff; cursor: pointer; font-size: 13px; }
+    button.danger { background: #e53935; }
+    button.ghost { background: #eee; color: #333; }
+    button.up, button.down { background: #e0e0e0; color: #333; padding: 4px 8px; }
+    button.tiny { padding: 3px 9px; border-radius: 5px; background: #fff; color: #c62828; border: 1px solid #f0c4c4; font-size: 12px; }
+    .toolbar { display: flex; gap: 8px; margin-top: 16px; }
+    textarea { width: 100%; min-height: 70px; font-family: monospace; font-size: 12px; padding: 8px; border: 1px solid #ddd; border-radius: 6px; }
+    .hint { font-size: 12px; color: #999; margin-top: 4px; line-height: 1.6; }
+    .rule-head { display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px; }
+    .rule-head .order { font-weight: 600; color: #1a73e8; font-size: 13px; }
+    .rule-head .ops { display: flex; gap: 6px; }
+    .toggle-wrap { display: flex; align-items: center; gap: 6px; font-size: 13px; }
+    .host-list { display: flex; flex-direction: column; gap: 6px; }
+    .host-item {
+      display: flex; align-items: center; justify-content: space-between; gap: 10px;
+      background: #fff; border: 1px solid #e6eecb; border-radius: 6px; padding: 6px 10px;
+      font-family: monospace; font-size: 12px; color: #33691e;
+    }
+    .empty { font-size: 12px; color: #999; }
+    .share-status { font-size: 12px; color: #888; line-height: 1.6; }
+    .share-status.ok { color: #2e7d32; }
+    .share-status.err { color: #c62828; }
+    .share-preview { margin-top: 8px; }
+    .share-preview summary { cursor: pointer; font-size: 12px; color: #1a73e8; }
+    .share-cols { display: flex; gap: 14px; flex-wrap: wrap; margin-top: 8px; }
+    .share-col { flex: 1 1 260px; min-width: 240px; }
+    .share-col h3 { font-size: 12px; color: #666; margin: 0 0 4px; font-weight: 600; }
+    .share-list {
+      max-height: 180px; overflow: auto; background: #fff; border: 1px solid #eee;
+      border-radius: 6px; padding: 6px 8px; font-family: monospace; font-size: 11px; color: #444;
+    }
+    .share-item { display: flex; gap: 8px; line-height: 1.7; }
+    .share-type { color: #999; flex: 0 0 104px; }
+    .share-more { color: #999; padding-top: 4px; }
+    .toast {
+      position: fixed; right: 20px; bottom: 20px; padding: 10px 16px;
+      background: #323232; color: #fff; border-radius: 6px; font-size: 13px;
+      opacity: 0; transition: opacity .3s; pointer-events: none;
+    }
+    .toast.show { opacity: 1; }
+  </style>
+</head>
+<body>
+  <h1>代理高级配置</h1>
+  <div class="intro">
+    默认所有标签页直连。某个站点连接失败时，扩展会尝试通过下面的 VPN 代理访问；
+    探测成功后只为该站点启用代理并自动刷新页面，探测失败则回退直连并进入冷却。
+    「始终走代理的域名」列表里的域名不受此限，会无条件走 VPN。
+    <br />注意：Chrome 的代理设置是浏览器级的，因此代理按“站点”生效，而不是严格的单标签页。
+  </div>
+
+  <h2>工作模式</h2>
+  <div class="row">
+    <select id="modeSelect">
+      <option value="auto_fallback">智能按需（默认直连，失败时自动走 VPN）</option>
+      <option value="pac_script">手动：PAC 脚本（按规则分流）</option>
+      <option value="fixed_servers">手动：固定服务器（仅第一条规则）</option>
+      <option value="auto_detect">手动：自动检测</option>
+      <option value="system">手动：系统代理</option>
+    </select>
+    <label class="toggle-wrap">
+      <input type="checkbox" id="autoEnabled" />
+      启用智能按需代理
+    </label>
+  </div>
+
+  <h2>VPN 代理</h2>
+  <div class="card">
+    <div class="row">
+      <label>类型</label>
+      <select id="afScheme">
+        <option value="http">HTTP</option>
+        <option value="https">HTTPS</option>
+        <option value="socks4">SOCKS4</option>
+        <option value="socks5">SOCKS5</option>
+      </select>
+      <label>主机</label>
+      <input type="text" id="afHost" class="grow" placeholder="127.0.0.1" />
+      <label>端口</label>
+      <input type="number" id="afPort" class="w90" placeholder="1080" />
+    </div>
+    <div class="row">
+      <label>探测超时</label>
+      <input type="number" id="afTimeout" class="w90" /> <span class="hint">毫秒</span>
+      <label>自动刷新次数</label>
+      <input type="number" id="afReloads" class="w90" />
+      <label>冷却时间</label>
+      <input type="number" id="afCooldown" class="w90" /> <span class="hint">秒</span>
+    </div>
+    <div class="row">
+      <label class="toggle-wrap">
+        <input type="checkbox" id="afSubdomains" />
+        同时代理子域名（如 a.example.com）
+      </label>
+    </div>
+    <div class="row">
+      <label class="toggle-wrap">
+        <input type="checkbox" id="fastEnabled" />
+        页面超过阈值仍无响应就立即切换 VPN
+      </label>
+      <label>阈值</label>
+      <input type="number" id="fastTimeout" class="w90" min="300" max="10000" step="100" />
+      <span class="hint">毫秒</span>
+    </div>
+    <div class="hint">
+      开启后不再等 Chrome 自己的 TCP 超时（被静默丢包的地址实测要 75 秒）：页面导航超过阈值还没收到任何响应，
+      扩展会先确认本机仍能上网（请求国内地址），再探测 VPN，成功就立刻重载该页面走代理。<br />
+      <b>页面主文档走 VPN 之后，页面里的资源域名（图片、脚本、媒体、XHR）也会用同一阈值快速纳入代理</b>，
+      必要时自动刷新一次，把卡住的资源重新取回来。<br />
+      建议 1000~2000 毫秒。设得太小可能把“只是加载慢”的正常站点也切到 VPN。
+    </div>
+    <div class="hint">
+      只有探测成功的站点才会出现在下面的列表里；移除后该站点恢复直连。
+    </div>
+  </div>
+
+  <h2>始终走代理的域名（每行一个，自动包含所有子域名）</h2>
+  <div class="card">
+    <textarea id="alwaysProxy" placeholder="youtube.com&#10;googlevideo.com&#10;ytimg.com"></textarea>
+    <div class="hint">
+      这里的域名不再等“连接失败”才启用代理，第一个请求就直接走 VPN。<br />
+      适合“主站能打开、但视频/CDN 域名被封锁”的站点：例如 YouTube 的视频域名
+      <code>googlevideo.com</code> 解析被污染后会静默丢包，只能等几十秒 TCP 超时，
+      靠失败探测永远追不上，所以必须在这里提前声明。<br />
+      不区分协议、路径和端口，写 <code>example.com</code> 即可覆盖 <code>*.example.com</code>。
+    </div>
+  </div>
+
+  <h2>引用分流规则（每 1 分钟自动同步）</h2>
+  <div class="card">
+    <div class="row">
+      <label>规则地址</label>
+      <input type="text" id="ruleShareUrl" class="grow" placeholder="http://localhost:8080/api/rule-share?password=..." />
+      <button id="btnRuleShareSync">立即同步</button>
+    </div>
+    <div class="row">
+      <span class="share-status" id="ruleShareStatus">尚未同步</span>
+    </div>
+    <div class="hint">
+      从上面的地址拉取 <code>{ "direct": [...], "proxy": [...] }</code>，每项是
+      <code>{ "type": "...", "value": "..." }</code>；type 支持
+      <code>domain</code>（精确域名）、<code>domain-suffix</code>（域名及子域名）、
+      <code>domain-keyword</code>（域名关键字）、<code>ip-cidr</code>（IPv4 / IPv6 网段）。<br />
+      同步来的规则会与已有规则合并，不会覆盖本地配置：直连部分强制直连，分流部分走上面的 <b>VPN 代理</b>。
+      在「智能按需」和「PAC 脚本」模式下生效。<br />
+      匹配优先级：本地绕过列表 → 引用规则的直连部分 → 本地代理规则 → 引用规则的分流部分 → 直连。<br />
+      地址为空、接口没有返回有效规则或请求报错时不会同步（保留上次成功同步的规则）；清空地址会移除已同步的规则。
+    </div>
+    <div class="share-preview" id="ruleSharePreview"></div>
+  </div>
+
+  <h2>已自动启用 VPN 的站点</h2>
+  <div class="card">
+    <div class="host-list" id="smartHostList"></div>
+    <div class="row" style="margin-top:10px">
+      <button id="btnClearHosts" class="ghost">全部清除</button>
+      <span class="hint">清除后所有站点立即恢复直连。</span>
+    </div>
+  </div>
+
+  <h2>代理规则（手动模式按顺序匹配，第一条命中的生效）</h2>
+  <div id="rules"></div>
+  <button id="addRule" class="ghost">+ 添加规则</button>
+
+  <h2>绕过列表（每行一个，支持 &lt;local&gt;）</h2>
+  <textarea id="bypassList" placeholder="localhost&#10;127.0.0.1&#10;*.internal.com"></textarea>
+
+  <h2>代理认证（可选）</h2>
+  <div class="row">
+    <label>用户名</label>
+    <input type="text" id="authUser" class="grow" />
+    <label>密码</label>
+    <input type="password" id="authPass" class="grow" />
+  </div>
+
+  <div class="toolbar">
+    <button id="save">保存并应用</button>
+    <button id="reset" class="danger">恢复默认</button>
+  </div>
+
+  <div class="toast" id="toast"></div>
+
+  <script src="options.js"></script>
+</body>
+</html>

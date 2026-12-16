@@ -1,0 +1,79 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <link rel="stylesheet" href="popup.css" />
+</head>
+<body>
+  <div class="container">
+    <header>
+      <h1>代理配置</h1>
+      <label class="switch">
+        <input type="checkbox" id="toggleEnabled" />
+        <span class="slider"></span>
+      </label>
+    </header>
+
+    <div class="status" id="status">未启用</div>
+
+    <div class="field">
+      <label>代理模式</label>
+      <select id="modeSelect">
+        <option value="auto_fallback">智能按需（默认直连 + 始终代理列表）</option>
+        <option value="pac_script">PAC 脚本（多规则自动分流）</option>
+        <option value="fixed_servers">固定服务器（仅第一条规则）</option>
+        <option value="auto_detect">自动检测</option>
+        <option value="system">系统代理</option>
+      </select>
+    </div>
+
+    <!-- 智能按需代理状态 -->
+    <section class="panel" id="smartPanel">
+      <div class="panel-title">智能按需代理</div>
+      <div class="smart-state" id="smartState">—</div>
+      <div class="smart-meta">
+        <div>站点：<code id="smartHost">—</code></div>
+        <div>VPN：<code id="smartProxy">—</code></div>
+        <div id="smartAlwaysRow" style="display:none">来源：<code id="smartSource">「始终走代理」域名列表</code></div>
+      </div>
+      <div class="smart-actions">
+        <button id="btnSmartEnable" class="small primary">立即尝试 VPN</button>
+        <button id="btnSmartDisable" class="small">取消此站点代理</button>
+        <button id="btnSmartTest" class="small">测试 VPN</button>
+      </div>
+      <div class="conn-result" id="smartTestResult" style="display:none"></div>
+    </section>
+
+    <!-- 匹配测试：自动使用当前标签页 URL -->
+    <section class="panel">
+      <div class="panel-title row">
+        <span>匹配测试</span>
+        <button id="btnMatch" class="tiny">刷新</button>
+      </div>
+      <div class="tab-url" id="tabUrl">—</div>
+      <div class="match-result" id="matchResult">—</div>
+    </section>
+
+    <!-- 规则列表（手动模式使用） -->
+    <section class="panel" id="rulesPanel">
+      <div class="panel-title">已启用规则（按顺序匹配）</div>
+      <div id="ruleList" class="rule-list"></div>
+    </section>
+
+    <!-- 连接测试：自动使用当前标签页 URL -->
+    <section class="panel">
+      <div class="panel-title row">
+        <span>连接测试</span>
+        <button id="btnTest" class="tiny">测试当前页面</button>
+      </div>
+      <div class="tab-url" id="connUrl">—</div>
+      <div class="conn-result" id="connResult">—</div>
+    </section>
+
+    <div class="actions">
+      <button id="btnOptions">高级配置</button>
+    </div>
+  </div>
+  <script src="popup.js"></script>
+</body>
+</html>

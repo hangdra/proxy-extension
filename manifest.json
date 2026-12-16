@@ -1,0 +1,27 @@
+{
+  "manifest_version": 3,
+  "name": "Proxy Configurator",
+  "version": "1.3.2",
+  "description": "新标签页默认直连，遇到连接失败时自动尝试 VPN 并只为该站点启用代理",
+  "permissions": [
+    "proxy",
+    "storage",
+    "alarms",
+    "tabs",
+    "webRequest",
+    "webRequestAuthProvider",
+    "activeTab"
+  ],
+  "host_permissions": ["<all_urls>"],
+  "background": { "service_worker": "background.js" },
+  "action": {
+    "default_popup": "popup.html",
+    "default_title": "Proxy Configurator"
+  },
+  "options_page": "options.html",
+  "icons": {
+    "16": "icons/icon16.png",
+    "48": "icons/icon48.png",
+    "128": "icons/icon128.png"
+  }
+}
