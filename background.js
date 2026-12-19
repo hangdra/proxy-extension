@@ -4,11 +4,13 @@
  * 两种工作方式：
  *  1. 手动规则模式：pac_script / fixed_servers / auto_detect / system
  *  2. 智能按需模式：auto_fallback
- *     - 所有标签页默认直连（chrome.proxy 设为 direct）
- *     - webRequest.onErrorOccurred 发现连接失败后，临时通过配置的
- *       VPN 代理探测该站点
- *     - 探测成功 => 把该 host 加入代理列表，并自动重载标签页
- *     - 探测失败 => 回退直连，并进入冷却期，避免反复探测
+ *     扩展不再自己学习 / 生成持久分流规则：长期出口只由后端共享的 proxy 规则
+ *     和本地 bypassList / alwaysProxy 决定（详见 docs/proxy-routing.md）。
+ *     - 默认直连；连接错误、TLS 重置、导航超时、直连响应与代理签名不一致
+ *       （假直连成功 / 拦截页）时，先确认本机在线，再通过 VPN 实测；
+ *     - VPN 实测可用 => 本次浏览器会话临时接管该 host（只存 storage.session，
+ *       不写 config），自动重载，并通过 X-Client-Proxy-Hosts 报给后端；
+ *     - VPN 实测不可用 => 保持 / 回退直连并短暂冷却，避免反复探测。
  *
  * 说明：Chrome 的 proxy API 是浏览器级的，并不支持真正的 per-tab
  * 代理。因此这里按“失败的站点(host)”启用代理；触发、状态展示和
@@ -72,7 +74,9 @@ const DEFAULT_CONFIG = {
   }
 };
 
-/* 只有这些错误才认为是“连接层面失败”，值得尝试 VPN */
+/* 直连连接层失败：TCP 连不上，或者 TCP 连上但 TLS 握手/证书/协议失败
+ * （“假直连成功但实际连接不成功”），才值得进入“确认本机在线 → VPN 实测”流程。
+ * 不含 ERR_ABORTED / ERR_BLOCKED_BY_CLIENT 这类非站点不可用错误。 */
 const CONNECTIVITY_ERRORS = new Set([
   "net::ERR_CONNECTION_TIMED_OUT",
   "net::ERR_CONNECTION_REFUSED",
@@ -89,13 +93,27 @@ const CONNECTIVITY_ERRORS = new Set([
   "net::ERR_SSL_PROTOCOL_ERROR",
   "net::ERR_SSL_HANDSHAKE_FAILED",
   "net::ERR_SSL_VERSION_OR_CIPHER_MISMATCH",
+  "net::ERR_SSL_BAD_RECORD",
+  "net::ERR_SSL_OBSOLETE_VERSION",
+  "net::ERR_SSL_OBSOLETE_CIPHER",
+  "net::ERR_SSL_PINNED_KEY_NOT_IN_CERT_CHAIN",
+  "net::ERR_CERT_AUTHORITY_INVALID",
+  "net::ERR_CERT_COMMON_NAME_INVALID",
+  "net::ERR_CERT_DATE_INVALID",
+  "net::ERR_CERT_INVALID",
+  "net::ERR_CERT_REVOKED",
+  "net::ERR_CERT_WEAK_KEY",
+  "net::ERR_CERT_CONTAINS_ERRORS",
+  "net::ERR_CERTIFICATE_TRANSPARENCY_REQUIRED",
+  "net::ERR_TLS13_DOWNGRADE_DETECTED",
+  "net::ERR_HTTP2_PROTOCOL_ERROR",
+  "net::ERR_INCOMPLETE_CHUNKED_ENCODING",
+  "net::ERR_CONTENT_LENGTH_MISMATCH",
   "net::ERR_QUIC_PROTOCOL_ERROR"
 ]);
 
 /* 这些请求类型失败通常不代表站点不可达，忽略 */
 const SKIP_REQUEST_TYPES = new Set(["ping", "csp_report"]);
-
-const HTTP_PROBE_FAIL_STATUS = new Set([407, 502, 503, 504]);
 
 /* ---------- 通用工具 ---------- */
 function clone(obj) {
@@ -441,32 +459,35 @@ function compareShareRules(a, b) {
   return 0;
 }
 
-/* 校验并去重；返回 { rules: {direct, proxy}, ignored } */
+/* 校验并去重；返回 { rules: {direct, proxy}, ignored }
+ *
+ * 只同步后台的代理规则。直连规则（尤其是后端自动学到的直连规则）不再同步：
+ * 扩展对没有命中代理规则的域名一律先直连；直连不可用只做运行时复核并临时
+ * 接管，不再自己学出分流规则。direct 恒为空数组只为兼容旧结构。
+ */
 function sanitizeShareRules(raw) {
   const source = raw && typeof raw === "object" ? raw : {};
   const out = { direct: [], proxy: [] };
   let ignored = 0;
 
-  for (const key of ["direct", "proxy"]) {
-    const list = Array.isArray(source[key]) ? source[key] : [];
-    const seen = new Set();
-    for (const item of list) {
-      if (out[key].length >= RULE_SHARE_MAX_PER_LIST) {
-        ignored++;
-        continue;
-      }
-      const rule = normalizeShareRule(item);
-      if (!rule) {
-        ignored++;
-        continue;
-      }
-      const id = rule.type + "\u0000" + rule.value;
-      if (seen.has(id)) continue;
-      seen.add(id);
-      out[key].push(rule);
+  const list = Array.isArray(source.proxy) ? source.proxy : [];
+  const seen = new Set();
+  for (const item of list) {
+    if (out.proxy.length >= RULE_SHARE_MAX_PER_LIST) {
+      ignored++;
+      continue;
     }
-    out[key].sort(compareShareRules);
+    const rule = normalizeShareRule(item);
+    if (!rule) {
+      ignored++;
+      continue;
+    }
+    const id = rule.type + "\u0000" + rule.value;
+    if (seen.has(id)) continue;
+    seen.add(id);
+    out.proxy.push(rule);
   }
+  out.proxy.sort(compareShareRules);
   return { rules: out, ignored };
 }
 
@@ -487,7 +508,8 @@ function compileShareRule(rule) {
 }
 
 function setCompiledShareRules() {
-  ruleShare.direct = ruleShare.rules.direct.map(compileShareRule).filter(Boolean);
+  // 直连规则不再同步，也不参与任何匹配
+  ruleShare.direct = [];
   ruleShare.proxy = ruleShare.rules.proxy.map(compileShareRule).filter(Boolean);
 }
 
@@ -519,10 +541,6 @@ function matchesSharedHost(host, list) {
     }
   }
   return false;
-}
-
-function isSharedDirectHost(host) {
-  return matchesSharedHost(host, ruleShare.direct);
 }
 
 function isSharedProxiedHost(host) {
@@ -732,7 +750,7 @@ async function fetchRuleSharePayload(url) {
   try {
     let res;
     const headers = { "Accept": "application/json" };
-    const reportedHosts = [...smart.hosts].sort()
+    const reportedHosts = [...failover.hosts].sort()
       .slice(0, RULE_SHARE_MAX_REPORTED_HOSTS);
     if (reportedHosts.length > 0) {
       headers["X-Client-Proxy-Hosts"] = reportedHosts.join(",");
@@ -772,12 +790,10 @@ async function fetchRuleSharePayload(url) {
 
 function validateSharePayload(payload) {
   if (!payload || typeof payload !== "object" || Array.isArray(payload)) {
-    throw new Error("接口返回格式不正确（应为包含 direct/proxy 的对象）");
+    throw new Error("接口返回格式不正确（应为包含 proxy 数组的对象）");
   }
-  for (const key of ["direct", "proxy"]) {
-    if (payload[key] != null && !Array.isArray(payload[key])) {
-      throw new Error(`接口返回的 ${key} 字段不是数组`);
-    }
+  if (!Array.isArray(payload.proxy)) {
+    throw new Error("接口返回的 proxy 字段不是数组");
   }
 }
 
@@ -851,11 +867,6 @@ async function doSyncRuleShare(opts = {}) {
       proxy: sanitized.rules.proxy.length
     };
 
-    // “没有返回值”时按需求不进行同步，保留上一份规则
-    if (counts.direct + counts.proxy === 0) {
-      throw new Error("接口没有返回有效规则");
-    }
-
     // 拉取期间地址被清空了：这次结果是过期的，直接丢弃
     const latestConfig = await getConfig();
     if (url && !normalizeRuleShareUrl(latestConfig.ruleShare && latestConfig.ruleShare.url)) {
@@ -875,17 +886,6 @@ async function doSyncRuleShare(opts = {}) {
     ruleShare.fetchedAt = Date.now();
     ruleShare.error = "";
     setCompiledShareRules();
-
-    // 已经被“失败学习”代理、但现在明确要求直连的站点，顺手移出学习列表
-    let pruned = 0;
-    for (const h of [...smart.hosts]) {
-      if (isSharedDirectHost(h)) {
-        smart.hosts.delete(h);
-        smart.committedAt.delete(h);
-        pruned++;
-      }
-    }
-    if (pruned > 0) schedulePersist();
   } catch (e) {
     ruleShare.error = String((e && e.message) || e);
     await saveRuleShareState();
@@ -966,17 +966,23 @@ async function reconcileRuleShare() {
 }
 
 /* ---------- 运行状态 ---------- */
+/* 扩展不再学习分流规则：长期出口只来自本地配置（绕过列表 / 始终代理）
+ * 和后端共享的 proxy 规则。下面的 hosts 只是“本次浏览器会话内直连经复核
+ * 确认不可用，临时走 VPN 接管”的站点：
+ *   - 只写 chrome.storage.session，刷新浏览器就消失，不写 config、不叫规则；
+ *   - 由直连失败 / TLS 重置 / 响应签名不一致等运行时证据触发（见 docs/proxy-routing.md）；
+ *   - 每次规则共享同步时作为 X-Client-Proxy-Hosts 报给后端，由后端决定怎么改规则。 */
 const sessionArea = chrome.storage.session || chrome.storage.local;
 
-const smart = {
-  hosts: new Set(),          // 已确认可走 VPN 的 host
-  cooldowns: new Map(),      // host -> 冷却截止时间
-  probing: new Set(),        // 正在探测的 host
-  tabState: new Map(),       // tabId -> { state, host, url, message, ts }
-  reloads: new Map(),        // "tabId::host" -> 已自动重载次数
-  recentFailures: new Map(), // host -> { count, first }
-  committedAt: new Map(),    // host -> 自动启用代理的时间
-  directSuccesses: new Map() // host -> { count, lastAt } 直连成功次数（用于保护稳定直连站点）
+const failover = {
+  hosts: new Set(),        // 本次会话直连不可用、临时改走 VPN 的 host
+  probing: new Set(),      // 正在通过 VPN 探测/复核的 host（临时加入 PAC 走代理）
+  verifying: new Set(),    // 正在对照直连与代理响应的 host（复核期间仍走直连）
+  cooldowns: new Map(),    // host -> 探测失败后允许再次尝试的时间（仅防抖，不决定长期路由）
+  verifiedAt: new Map(),   // host -> 最近一次复核“直连可用”的时间（TTL 内不重复复核）
+  activatedAt: new Map(),  // host -> 临时改走代理的时间（用于忽略迟到的直连错误）
+  tabState: new Map(),     // tabId -> { state, host, url, message, ts }
+  reloads: new Map()       // "tabId::host" -> 已自动重载次数
 };
 
 /* ---------- 快速切换（页面导航超时即切 VPN） ---------- */
@@ -984,12 +990,10 @@ const FAST_DEFAULT = { enabled: true, timeoutMs: 1200 };
 
 const fastNav = {
   enabled: FAST_DEFAULT.enabled,
-  learningEnabled: false,
   timeoutMs: FAST_DEFAULT.timeoutMs,
   alwaysProxy: [],
   bypassList: [],
   includeSub: true,
-  sharedDirect: [],
   sharedProxy: []
 };
 
@@ -1016,11 +1020,16 @@ const CONNECTIVITY_URLS = ["https://www.baidu.com/"];
 const CONNECTIVITY_CACHE_MS = 30 * 1000;
 const CONNECTIVITY_FAILURE_CHECK_MAX_AGE_MS = 1000;
 
-/* 已经多次直连成功的站点：单次偶发失败不立刻学成代理，需要连续失败达到阈值 */
-const DIRECT_STABLE_SUCCESSES = 3;
-const DIRECT_STABLE_REQUIRED_FAILURES = 3;
-const DIRECT_FAILURE_WINDOW_MS = 2 * 60 * 1000;
-const DIRECT_SUCCESS_MAX_ENTRIES = 1000;
+/* 直连可用性复核（对照后端 _direct_tls_ok / classify_auto_rule_host）：
+ * 直连连续 3 次完整 HTTP(S) GET 都可用、且签名彼此一致，才算“直连可用”；
+ * 代理最多试 2 次，取第一份可用响应和直连结果做签名对照。
+ * 复核通过的 host 在 TTL 内不再重复探测（只存在内存里，SW 重启就清空）。 */
+const DIRECT_VERIFY_TTL_MS = 300 * 1000;
+const DIRECT_VERIFY_ATTEMPTS = 3;
+const PROXY_VERIFY_ATTEMPTS = 2;
+const DIRECT_VERIFY_ATTEMPT_DELAY_MS = 250;
+const DIRECT_VERIFY_TIMEOUT_MS = 4000;
+const PROBE_RESPONSE_READ_LIMIT = 65536;
 
 function checkInternet(opts = {}) {
   const maxAgeRaw = Number(opts.maxAgeMs);
@@ -1070,24 +1079,22 @@ let lastCleanup = 0;
 
 const stateReady = (async () => {
   try {
-    const { smartState } = await sessionArea.get("smartState");
-    if (!smartState) return;
-    for (const h of smartState.hosts || []) {
-      if (h) smart.hosts.add(String(h).toLowerCase());
+    const { failoverState } = await sessionArea.get("failoverState");
+    if (!failoverState) return;
+    for (const h of failoverState.hosts || []) {
+      if (h) failover.hosts.add(String(h).toLowerCase());
     }
     const now = Date.now();
-    for (const [h, until] of smartState.cooldowns || []) {
-      if (until > now) smart.cooldowns.set(h, until);
+    for (const [h, until] of failoverState.cooldowns || []) {
+      if (until > now) failover.cooldowns.set(h, until);
     }
-    for (const entry of smartState.directSuccesses || []) {
-      if (!Array.isArray(entry)) continue;
-      const h = String(entry[0] || "").toLowerCase();
-      const count = Math.max(0, Math.min(DIRECT_STABLE_SUCCESSES, Number(entry[1]) || 0));
-      const lastAt = Number(entry[2]) || 0;
-      if (h && count > 0) smart.directSuccesses.set(h, { count, lastAt });
+    for (const [h, at] of failoverState.activatedAt || []) {
+      if (h && failover.hosts.has(String(h).toLowerCase())) {
+        failover.activatedAt.set(String(h).toLowerCase(), Number(at) || now);
+      }
     }
   } catch (e) {
-    console.warn("[SmartProxy] 读取运行状态失败:", e);
+    console.warn("[SmartProxy] 读取本次会话的临时代理状态失败:", e);
   }
 })();
 
@@ -1108,14 +1115,25 @@ function schedulePersist() {
   persistTimer = setTimeout(() => {
     const now = Date.now();
     sessionArea.set({
-      smartState: {
-        hosts: [...smart.hosts],
-        cooldowns: [...smart.cooldowns.entries()].filter(([, until]) => until > now),
-        directSuccesses: [...smart.directSuccesses.entries()]
-          .map(([h, rec]) => [h, rec.count, rec.lastAt])
+      failoverState: {
+        hosts: [...failover.hosts],
+        cooldowns: [...failover.cooldowns.entries()].filter(([, until]) => until > now),
+        activatedAt: [...failover.activatedAt.entries()].filter(([h]) => failover.hosts.has(h))
       }
     }).catch(() => {});
   }, 150);
+}
+
+/* 清空“本次会话临时代理接管”的全部运行状态（浏览器启动/扩展安装/用户手动清除时） */
+function clearAllFailoverState() {
+  failover.hosts.clear();
+  failover.probing.clear();
+  failover.verifying.clear();
+  failover.cooldowns.clear();
+  failover.verifiedAt.clear();
+  failover.activatedAt.clear();
+  failover.tabState.clear();
+  failover.reloads.clear();
 }
 
 /* ---------- 代理写入串行化 ---------- */
@@ -1156,7 +1174,7 @@ function resolveSharedProxy(config) {
 }
 
 /* 手动规则模式使用的 PAC
- * 匹配顺序：本地绕过 → 引用规则的直连部分 → 本地规则 → 引用规则的分流部分 → 直连
+ * 匹配顺序：本地绕过 → 本地规则 → 引用规则的 proxy 部分 → 直连
  * （分流的请求要统一走 VPN，所以放在本地规则之后，不会抢走用户显式配置的规则。）
  */
 function buildRulePac(config) {
@@ -1176,7 +1194,6 @@ function buildRulePac(config) {
   const lines = [];
   lines.push('var rules = ' + JSON.stringify(rules) + ';');
   lines.push('var bypassList = ' + JSON.stringify(config.bypassList || []) + ';');
-  lines.push('var sharedDirect = ' + JSON.stringify(ruleShare.direct) + ';');
   lines.push('var sharedProxy = ' + JSON.stringify(ruleShare.proxy) + ';');
   lines.push('var sharedProxyString = ' + JSON.stringify(sharedProxyString) + ';');
   lines.push('');
@@ -1203,7 +1220,6 @@ function buildRulePac(config) {
   lines.push('function FindProxyForURL(url, host) {');
   lines.push('  host = String(host || "").toLowerCase();');
   lines.push('  if (isBypassed(host)) return "DIRECT";');
-  lines.push('  if (matchesShared(host, sharedDirect)) return "DIRECT";');
   lines.push('  for (var i = 0; i < rules.length; i++) {');
   lines.push('    if (matchPattern(url, rules[i].pattern)) {');
   lines.push('      return rules[i].proxy;');
@@ -1216,9 +1232,9 @@ function buildRulePac(config) {
 }
 
 /* 智能按需模式使用的 PAC：
- *   - 本地绕过列表 + 引用规则的直连部分 → 直连
- *   - 本地 alwaysProxy + 引用规则的分流部分 → VPN
- *   - proxyHosts 是“失败后学习到”的站点，其余一律直连
+ *   - 本地绕过列表 → 直连
+ *   - 本地 alwaysProxy + 引用规则的 proxy 部分 → VPN
+ *   - hosts 是本次会话“直连经复核不可用、临时代理接管”的站点，其余一律直连
  */
 function buildAutoPac(config, hosts) {
   const af = config.autoFallback || {};
@@ -1232,7 +1248,6 @@ function buildAutoPac(config, hosts) {
   lines.push('var proxyHosts = ' + JSON.stringify(hosts || []) + ';');
   lines.push('var alwaysProxy = ' + JSON.stringify(alwaysProxy) + ';');
   lines.push('var bypassList = ' + JSON.stringify(config.bypassList || []) + ';');
-  lines.push('var sharedDirect = ' + JSON.stringify(ruleShare.direct) + ';');
   lines.push('var sharedProxy = ' + JSON.stringify(ruleShare.proxy) + ';');
   lines.push('var proxyString = ' + JSON.stringify(proxyString) + ';');
   lines.push('var includeSubdomains = ' + (includeSubdomains ? 'true' : 'false') + ';');
@@ -1265,7 +1280,6 @@ function buildAutoPac(config, hosts) {
   lines.push('  host = String(host || "").toLowerCase();');
   lines.push('  if (!host) return "DIRECT";');
   lines.push('  if (isBypassed(host)) return "DIRECT";');
-  lines.push('  if (matchesShared(host, sharedDirect)) return "DIRECT";');
   lines.push('  if (matchesDomain(host, alwaysProxy)) return proxyString;');
   lines.push('  if (matchesShared(host, sharedProxy)) return proxyString;');
   lines.push('  for (var i = 0; i < proxyHosts.length; i++) {');
@@ -1288,14 +1302,14 @@ async function applyAutoProxyLocked(config, extraHost) {
     return;
   }
 
-  const hosts = new Set(smart.hosts);
+  const hosts = new Set(failover.hosts);
   // 所有“正在探测”的 host 也要临时纳入 PAC，否则并发探测时后写的会覆盖先写的
-  for (const h of smart.probing) hosts.add(h);
+  for (const h of failover.probing) hosts.add(h);
   if (extraHost) hosts.add(String(extraHost).toLowerCase());
   const list = [...hosts].sort();
   const always = normalizeDomainList(af.alwaysProxy);
 
-  // 没有学习到的站点、没有“始终代理”域名、也没有同步来的分流规则时才真正直连
+  // 没有临时接管的站点、没有“始终代理”域名、也没有同步来的 proxy 规则时才真正直连
   if (list.length === 0 && always.length === 0 && ruleShare.proxy.length === 0) {
     await setProxyValue({ mode: "direct" }, "direct");
     scheduleBadgeRefresh();
@@ -1377,14 +1391,13 @@ async function applyProxy() {
   const fs = af.fastSwitch || {};
 
   // 缓存给同步的 webRequest 监听用（onBeforeRequest 不能 await）
-  fastNav.learningEnabled = !!config.enabled && config.mode === "auto_fallback" && af.enabled !== false;
-  fastNav.enabled = fastNav.learningEnabled && fs.enabled !== false;
+  const autoActive = !!config.enabled && config.mode === "auto_fallback" && af.enabled !== false;
+  fastNav.enabled = autoActive && fs.enabled !== false;
   const ft = Number(fs.directTimeoutMs);
   fastNav.timeoutMs = Number.isFinite(ft) && ft >= 300 ? Math.min(10000, ft) : FAST_DEFAULT.timeoutMs;
   fastNav.alwaysProxy = normalizeDomainList(af.alwaysProxy);
   fastNav.bypassList = config.bypassList || [];
   fastNav.includeSub = af.includeSubdomains !== false;
-  fastNav.sharedDirect = ruleShare.direct;
   fastNav.sharedProxy = ruleShare.proxy;
 
   return withProxyLock(() => applyProxyLocked(config));
@@ -1421,9 +1434,8 @@ function badgeKindForTab(tab, config, includeSub, af) {
     if (af.enabled === false) return "off";
     if (!isValidProxy(af.proxy)) return "err";
     if (host && isBypassed(host, config.bypassList)) return "off";
-    if (host && isSharedDirectHost(host)) return "off";
-    if (host && smart.probing.has(host)) return "probing";
-    if (host && (isAlwaysProxied(host, af.alwaysProxy) || isSharedProxiedHost(host) || isHostProxied(host, includeSub))) return "vpn";
+    if (host && (failover.probing.has(host) || failover.verifying.has(host))) return "probing";
+    if (host && (isAlwaysProxied(host, af.alwaysProxy) || isSharedProxiedHost(host) || isDirectFailoverHost(host, includeSub))) return "vpn";
     return "off"; // 默认直连：不显示任何代理标识
   }
 
@@ -1492,7 +1504,38 @@ function buildProbeCandidates(failedUrl, host) {
   });
 }
 
-async function probeFetch(url, timeoutMs) {
+/* 响应签名对照（参考后端 auto-learning-rules.md 的 _https_fetch_signature /
+ * _response_signature_matches / _probe_response_usable）：
+ * 只读响应头 + 最多 64KiB body，用来区分“真正的站点响应”和“网关拦截页 / 地区门户”。 */
+function normalizeSignatureUrl(rawUrl) {
+  const u = safeUrl(rawUrl);
+  if (!u) return "";
+  u.hash = "";
+  u.search = "";
+  return u.href;
+}
+
+async function readBodyLength(res) {
+  if (!res || !res.body) return 0;
+  let total = 0;
+  try {
+    const reader = res.body.getReader();
+    try {
+      while (total < PROBE_RESPONSE_READ_LIMIT) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (value) total = Math.min(PROBE_RESPONSE_READ_LIMIT, total + value.byteLength);
+      }
+    } finally {
+      try { await reader.cancel(); } catch { /* ignore */ }
+    }
+    return total;
+  } catch {
+    return -1;
+  }
+}
+
+async function fetchSignature(url, timeoutMs) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), Math.max(1000, timeoutMs));
   try {
@@ -1500,27 +1543,49 @@ async function probeFetch(url, timeoutMs) {
       method: "GET",
       cache: "no-store",
       credentials: "omit",
-      redirect: "manual",
+      redirect: "follow",
       signal: controller.signal,
-      headers: { "Cache-Control": "no-cache" }
+      headers: { "Cache-Control": "no-cache", "Accept": "*/*" }
     });
-
-    // 拿到任意 HTTP 响应就说明代理链路是通的
-    const status = res.status;
-    try {
-      if (res.body) await res.body.cancel();
-    } catch {
-      /* 忽略取消响应体的异常 */
-    }
-
-    if (res.type === "opaqueredirect") return true;
-    if (HTTP_PROBE_FAIL_STATUS.has(status)) return false;
-    return true;
+    const rawContentType = res.headers && res.headers.get
+      ? (res.headers.get("content-type") || "")
+      : "";
+    const sig = {
+      status: Number(res.status) || 0,
+      // 后端比较的是 Location 头；浏览器里跨源跳转只能看到最终 URL，
+      // 因此这里把去掉 query/hash 的最终 URL 作为 location 的等价签名。
+      location: normalizeSignatureUrl(res.url || url),
+      content_type: rawContentType.split(";")[0].trim().toLowerCase(),
+      body_len: 0
+    };
+    sig.body_len = await readBodyLength(res);
+    if (sig.body_len < 0) return null;
+    return sig;
   } catch {
-    return false;
+    return null;
   } finally {
     clearTimeout(timer);
   }
+}
+
+function probeResponseUsable(sig) {
+  return !!sig && Number(sig.status) > 0 && Number(sig.status) < 500;
+}
+
+function responseSignatureMatches(a, b, checkBody = true) {
+  if (!a || !b) return false;
+  if (Number(a.status) !== Number(b.status)) return false;
+  if ((a.location || "") !== (b.location || "")) return false;
+  if ((a.content_type || "") !== (b.content_type || "")) return false;
+  if (checkBody) {
+    const la = Number(a.body_len) || 0;
+    const lb = Number(b.body_len) || 0;
+    // 一边是很小的拦截/门户页，另一边是正常大页面，说明直连拿到的不是真站点。
+    if (Math.max(la, lb) >= 4096 && Math.min(la, lb) < Math.max(la, lb) * 0.25) {
+      return false;
+    }
+  }
+  return true;
 }
 
 async function probeCandidates(candidates, totalTimeoutMs) {
@@ -1528,7 +1593,8 @@ async function probeCandidates(candidates, totalTimeoutMs) {
   for (const url of candidates) {
     const remain = deadline - Date.now();
     if (remain < 300) break;
-    if (await probeFetch(url, Math.min(remain, 6000))) return true;
+    const sig = await fetchSignature(url, Math.min(remain, 6000));
+    if (probeResponseUsable(sig)) return true;
   }
   return false;
 }
@@ -1544,23 +1610,25 @@ async function runProbeLocked(config, host, failedUrl) {
   );
 }
 
-function isHostProxied(host, includeSubdomains) {
+/* 是否在本次会话的“直连失败临时接管”列表里（不是持久化的分流规则） */
+function isDirectFailoverHost(host, includeSubdomains) {
   if (!host) return false;
   const h = host.toLowerCase();
-  for (const p of smart.hosts) {
+  for (const p of failover.hosts) {
     if (h === p) return true;
     if (includeSubdomains && h.length > p.length && h.endsWith("." + p)) return true;
   }
   return false;
 }
 
-function removeHostFromProxy(host, includeSubdomains) {
+function clearFailoverHost(host, includeSubdomains) {
   let removed = false;
   const h = String(host || "").toLowerCase();
-  for (const p of [...smart.hosts]) {
+  for (const p of [...failover.hosts]) {
     if (h === p || (includeSubdomains && h.length > p.length && h.endsWith("." + p))) {
-      smart.hosts.delete(p);
-      smart.committedAt.delete(p);
+      failover.hosts.delete(p);
+      failover.activatedAt.delete(p);
+      failover.verifiedAt.delete(p);
       removed = true;
     }
   }
@@ -1574,78 +1642,19 @@ function sameOrSubdomain(host, domain) {
   return h === d || h.endsWith("." + d);
 }
 
-/* 当前配置下这个 host 是否应当直连（用于记录“直连成功”证据） */
-function isDirectPolicyHost(host) {
-  if (!host || !fastNav.learningEnabled) return false;
-  const h = String(host).toLowerCase();
-  if (isBypassed(h, fastNav.bypassList)) return true;
-  if (matchesSharedHost(h, fastNav.sharedDirect)) return true;
-  if (isAlwaysProxied(h, fastNav.alwaysProxy)) return false;
-  if (matchesSharedHost(h, fastNav.sharedProxy)) return false;
-  if (isHostProxied(h, fastNav.includeSub)) return false;
-  return true;
-}
-
-function trimDirectSuccesses() {
-  if (smart.directSuccesses.size <= DIRECT_SUCCESS_MAX_ENTRIES) return;
-  const entries = [...smart.directSuccesses.entries()]
-    .sort((a, b) => (a[1].lastAt || 0) - (b[1].lastAt || 0));
-  const remove = entries.length - DIRECT_SUCCESS_MAX_ENTRIES;
-  for (let i = 0; i < remove; i++) {
-    smart.directSuccesses.delete(entries[i][0]);
-  }
-}
-
-function recordDirectSuccess(host, now = Date.now()) {
+function markDirectVerified(host, now = Date.now()) {
   const h = String(host || "").toLowerCase();
-  if (!h) return;
-  const prev = smart.directSuccesses.get(h);
-  const count = Math.min(DIRECT_STABLE_SUCCESSES, (prev ? prev.count : 0) + 1);
-  const changed = !prev || prev.count !== count;
-  if (!prev) {
-    smart.directSuccesses.set(h, { count, lastAt: now });
-  } else {
-    prev.count = count;
-    prev.lastAt = now;
-  }
-  if (changed) {
-    trimDirectSuccesses();
-    schedulePersist();
-  }
-  // 直连成功说明之前暂存的失败计数不再有效
-  smart.recentFailures.delete(h);
+  if (h) failover.verifiedAt.set(h, now);
 }
 
-function recordDirectSuccessForRequest(details) {
-  if (!details || !fastNav.learningEnabled) return;
-  if (SKIP_REQUEST_TYPES.has(details.type)) return;
-  if (!/^https?:/i.test(details.url || "")) return;
-  const host = safeHost(details.url);
-  if (!host) return;
-  if (!isDirectPolicyHost(host)) return;
-  recordDirectSuccess(host);
-}
-
-function isDirectStable(host) {
-  const rec = smart.directSuccesses.get(String(host || "").toLowerCase());
-  return !!(rec && rec.count >= DIRECT_STABLE_SUCCESSES);
-}
-
-function noteDirectFailure(host, now = Date.now()) {
-  const h = String(host || "").toLowerCase();
-  const rec = smart.recentFailures.get(h) || { count: 0, first: now };
-  if (now - rec.first > DIRECT_FAILURE_WINDOW_MS) {
-    rec.count = 0;
-    rec.first = now;
-  }
-  rec.count += 1;
-  smart.recentFailures.set(h, rec);
-  return rec;
+function isDirectVerified(host, now = Date.now()) {
+  const at = failover.verifiedAt.get(String(host || "").toLowerCase()) || 0;
+  return at > 0 && now - at < DIRECT_VERIFY_TTL_MS;
 }
 
 function setTabState(tabId, state, host, url, message) {
   if (tabId == null) return;
-  smart.tabState.set(tabId, {
+  failover.tabState.set(tabId, {
     state,
     host: host || "",
     url: url || "",
@@ -1663,151 +1672,264 @@ function notifyPopup() {
   }
 }
 
-/* ---------- 失败 -> 探测 -> 提交/回退 ---------- */
-async function probeAndCommit(tabId, failedUrl, host, opts = {}) {
-  // 先同步占位，避免并发失败事件对同一 host 重复探测
+/* 直连不可用的 host 进入“本次会话临时代理接管”：不写 config、不生成规则，
+ * 同步共享规则时作为 X-Client-Proxy-Hosts 报给后端，由后端决定长期分流。 */
+let ruleShareReportTimer = null;
+function scheduleRuleShareReport() {
+  if (ruleShareReportTimer) return;
+  ruleShareReportTimer = setTimeout(() => {
+    ruleShareReportTimer = null;
+    syncRuleShare({ reason: "direct-failure" }).catch(() => {});
+  }, 800);
+}
+
+async function activateFailover(tabId, url, host, config, opts = {}) {
+  const af = config.autoFallback || {};
+  failover.hosts.add(host);
+  failover.activatedAt.set(host, Date.now());
+  failover.cooldowns.delete(host);
+  failover.verifiedAt.delete(host);
+  schedulePersist();
+  // 把 host 真正写进 PAC（activateFailover 的调用方已经结束了 probing 阶段）
+  await withProxyLock(() => applyAutoProxyLocked(config));
+  if (tabId != null) setTabState(tabId, "proxied", host, url);
+  scheduleBadgeRefresh();
+  notifyPopup();
+  scheduleRuleShareReport();
+  if (opts.reload) {
+    await reloadTabForHost(tabId, url, host, af, { fromTimeout: !!opts.fromTimeout });
+  } else if (opts.fromSubresource) {
+    // 临时代理了一个资源域名后，把还卡着的页面刷一次，让资源重新走代理取回
+    maybeReloadAfterSubresource(tabId);
+  }
+}
+
+/* 对照后端 classify_auto_rule_host 的完整分类：
+ *   直连连续 3 次可用且签名一致 + 代理签名相同（或代理不可用） => direct
+ *   直连可用但和代理响应明显不同（拦截页/地区门户/假直连成功）  => proxy
+ *   直连不可用但代理可用                                        => proxy
+ *   两边都不可用                                                => invalid（不改出口）
+ *
+ * 直连请求在 host 未加入 probing 时发起，所以走直连；
+ * 代理请求前把 host 临时加入 probing，让 applyAutoProxyLocked 把它并入 PAC。 */
+async function verifyDirectHost(tabId, url, host, opts = {}) {
+  if (!host) return { ok: false, reason: "no-host", host };
+  const config = await getConfig();
+  const af = config.autoFallback || {};
+  const includeSub = af.includeSubdomains !== false;
+
+  if (!config.enabled || config.mode !== "auto_fallback" || af.enabled === false) {
+    return { ok: false, reason: "disabled", host };
+  }
+  if (!isValidProxy(af.proxy)) return { ok: false, reason: "no-proxy", host };
+  if (isBypassed(host, config.bypassList)) return { ok: false, reason: "bypassed", host };
+  if (isAlwaysProxied(host, af.alwaysProxy) || isSharedProxiedHost(host)) {
+    return { ok: true, reason: "always", host };
+  }
+  if (isDirectFailoverHost(host, includeSub)) {
+    return { ok: true, reason: "already", host };
+  }
+  if (failover.verifying.has(host) || failover.probing.has(host)) {
+    return { ok: false, reason: "busy", host };
+  }
+  if (failover.verifying.size >= MAX_CONCURRENT_PROBES) {
+    return { ok: false, reason: "busy", host };
+  }
+  if ((failover.cooldowns.get(host) || 0) > Date.now()) {
+    return { ok: false, reason: "cooldown", host };
+  }
+  if (!(await checkInternet({ maxAgeMs: CONNECTIVITY_FAILURE_CHECK_MAX_AGE_MS }))) {
+    return { ok: false, reason: "offline", host };
+  }
+
+  failover.verifying.add(host);
+  let result = "invalid";
+  try {
+    setTabState(tabId, "probing", host, url);
+    notifyPopup();
+    scheduleBadgeRefresh();
+
+    // 1) 直连侧：连续 3 次完整 HTTP(S) GET（HTTPS 时证书由浏览器校验）
+    const directSigs = [];
+    let directOk = true;
+    for (let i = 0; i < DIRECT_VERIFY_ATTEMPTS; i++) {
+      const sig = await fetchSignature(url, DIRECT_VERIFY_TIMEOUT_MS);
+      if (!probeResponseUsable(sig)) {
+        directOk = false;
+        break;
+      }
+      directSigs.push(sig);
+      if (i + 1 < DIRECT_VERIFY_ATTEMPTS) await sleep(DIRECT_VERIFY_ATTEMPT_DELAY_MS);
+    }
+    if (directOk) {
+      for (const sig of directSigs.slice(1)) {
+        if (!responseSignatureMatches(directSigs[0], sig, false)) {
+          directOk = false;
+          break;
+        }
+      }
+    }
+
+    // 2) 代理侧：临时把 host 并入 PAC，最多试 2 次，取第一份可用签名
+    failover.probing.add(host);
+    await withProxyLock(() => applyAutoProxyLocked(config));
+    await sleep(120);
+    let proxySig = null;
+    for (let i = 0; i < PROXY_VERIFY_ATTEMPTS; i++) {
+      const sig = await fetchSignature(url, DIRECT_VERIFY_TIMEOUT_MS);
+      if (probeResponseUsable(sig)) {
+        proxySig = sig;
+        break;
+      }
+      if (i + 1 < PROXY_VERIFY_ATTEMPTS) await sleep(DIRECT_VERIFY_ATTEMPT_DELAY_MS);
+    }
+
+    if (directOk) {
+      if (!proxySig) result = "direct";
+      else if (directSigs.every(sig => responseSignatureMatches(sig, proxySig))) result = "direct";
+      else result = "proxy";
+    } else if (proxySig) {
+      result = "proxy";
+    }
+  } catch {
+    result = "invalid";
+  } finally {
+    failover.probing.delete(host);
+    failover.verifying.delete(host);
+    try {
+      await withProxyLock(() => applyAutoProxyLocked(config));
+    } catch {
+      /* ignore */
+    }
+  }
+
+  if (result === "proxy") {
+    await activateFailover(tabId, url, host, config, {
+      reload: opts.reload,
+      fromTimeout: opts.fromTimeout,
+      fromSubresource: opts.fromSubresource
+    });
+    return { ok: true, host, route: "proxy" };
+  }
+  if (result === "direct") {
+    markDirectVerified(host);
+    failover.cooldowns.delete(host);
+    if (tabId != null) setTabState(tabId, "direct", host, url);
+    scheduleBadgeRefresh();
+    notifyPopup();
+    return { ok: true, host, route: "direct" };
+  }
+
+  const until = Date.now() + (af.cooldownMs || 60 * 1000);
+  failover.cooldowns.set(host, until);
+  schedulePersist();
+  setTabState(tabId, "failed", host, url, "直连与 VPN 均不可用，无法判定");
+  scheduleBadgeRefresh();
+  notifyPopup();
+  return { ok: false, reason: "invalid", host, cooldownUntil: until };
+}
+
+/* 直连连接失败 / 导航超时后的探测：确认代理真的能拿到可用响应（status < 500），
+ * 能才把 host 纳入本次会话的临时代理接管。 */
+async function probeAndFailover(tabId, failedUrl, host, opts = {}) {
   if (!host) return { ok: false, reason: "no-host", host };
   const parsedFailed = safeUrl(failedUrl);
   if (!parsedFailed || (parsedFailed.protocol !== "http:" && parsedFailed.protocol !== "https:")) {
     return { ok: false, reason: "unsupported", host };
   }
-  if (smart.probing.has(host)) return { ok: false, reason: "busy", host };
-  if (smart.probing.size >= MAX_CONCURRENT_PROBES) return { ok: false, reason: "busy", host };
-  smart.probing.add(host);
-
-  try {
-    const config = await getConfig();
-    const af = config.autoFallback || {};
-    const includeSub = af.includeSubdomains !== false;
-
-    if (!config.enabled || config.mode !== "auto_fallback" || af.enabled === false) {
-      return { ok: false, reason: "disabled", host };
-    }
-    if (!isValidProxy(af.proxy)) {
-      return { ok: false, reason: "no-proxy", host };
-    }
-    if (isBypassed(host, config.bypassList)) {
-      return { ok: false, reason: "bypassed", host };
-    }
-    if (isSharedDirectHost(host)) {
-      // 引用的分流规则明确要求直连，不要探测/代理
-      return { ok: false, reason: "shared-direct", host };
-    }
-    if (isAlwaysProxied(host, af.alwaysProxy) || isSharedProxiedHost(host)) {
-      // 已经在“始终代理”列表或引用规则的分流部分里，无需探测
-      return { ok: true, reason: "always", host };
-    }
-    if (isHostProxied(host, includeSub)) {
-      return { ok: true, reason: "already", host };
-    }
-
-    const cooldownUntil = smart.cooldowns.get(host) || 0;
-    if (!opts.force && cooldownUntil > Date.now()) {
-      return { ok: false, reason: "cooldown", host, cooldownUntil };
-    }
-
-    if (!opts.force) {
-      // 先确认本机没有断网（直连 baidu）。断网时的失败不能当成站点被墙
-      if (!(await checkInternet({ maxAgeMs: CONNECTIVITY_FAILURE_CHECK_MAX_AGE_MS }))) {
-        return { ok: false, reason: "offline", host };
-      }
-      // 已经多次直连成功的站点需要连续失败达到阈值，避免偶发抖动就切到代理
-      if (isDirectStable(host)) {
-        const rec = smart.recentFailures.get(host);
-        if (!rec || rec.count < DIRECT_STABLE_REQUIRED_FAILURES) {
-          return { ok: false, reason: "stable-direct", host };
-        }
-      }
-    }
-
-    setTabState(tabId, "probing", host, failedUrl);
-    notifyPopup();
-
-    let ok = false;
-    let probeError = null;
-
-    try {
-      // 阶段 1：把该 host 临时并入 PAC。只在这一小段持锁，多个域名可以并发探测
-      await withProxyLock(() => applyAutoProxyLocked(config, host));
-      await sleep(120); // 给 Chrome 一点时间把新 PAC 应用到网络栈
-
-      // 阶段 2：真正的探测（最长 timeoutMs）不占用 proxyLock
-      ok = await probeCandidates(
-        buildProbeCandidates(failedUrl, host),
-        af.timeoutMs || 8000
-      );
-
-      // 阶段 3：提交或回滚，仍然只短暂持锁
-      await withProxyLock(async () => {
-        if (ok) {
-          smart.hosts.add(host);
-          smart.cooldowns.delete(host);
-          smart.committedAt.set(host, Date.now());
-          smart.recentFailures.delete(host);
-          schedulePersist();
-        }
-        // 先移出“探测中”再重算 PAC：成功时已进 hosts 会保留，失败时被剔除。
-        // 成员没变化时 setProxyValue 会因签名相同而跳过，不会重写 PAC。
-        smart.probing.delete(host);
-        await applyAutoProxyLocked(config);
-      });
-    } catch (e) {
-      probeError = e;
-      ok = false;
-      try {
-        await withProxyLock(async () => {
-          smart.probing.delete(host);
-          await applyAutoProxyLocked(config);
-        });
-      } catch {
-        /* ignore */
-      }
-    }
-
-    if (ok) {
-      setTabState(tabId, "proxied", host, failedUrl);
-      scheduleBadgeRefresh();
-      notifyPopup();
-      if (opts.reload) {
-        await reloadTabForHost(tabId, failedUrl, host, af, { fromTimeout: !!opts.fromTimeout });
-      } else if (opts.fromSubresource) {
-        // 学会资源域名后，把还卡着的页面刷一次，让它重新走代理取资源
-        maybeReloadAfterSubresource(tabId);
-      }
-      return { ok: true, host };
-    }
-
-    const until = Date.now() + (af.cooldownMs || 60 * 1000);
-    smart.cooldowns.set(host, until);
-    schedulePersist();
-    setTabState(
-      tabId,
-      "failed",
-      host,
-      failedUrl,
-      probeError ? String(probeError.message || probeError) : "VPN 探测未通过"
-    );
-    scheduleBadgeRefresh();
-    notifyPopup();
-
-    return {
-      ok: false,
-      reason: "probe-failed",
-      host,
-      cooldownUntil: until,
-      error: probeError ? String(probeError.message || probeError) : null
-    };
-  } finally {
-    smart.probing.delete(host);
+  if (failover.probing.has(host) || failover.verifying.has(host)) {
+    return { ok: false, reason: "busy", host };
   }
+  if (failover.probing.size >= MAX_CONCURRENT_PROBES) {
+    return { ok: false, reason: "busy", host };
+  }
+
+  const config = await getConfig();
+  const af = config.autoFallback || {};
+  const includeSub = af.includeSubdomains !== false;
+  if (!config.enabled || config.mode !== "auto_fallback" || af.enabled === false) {
+    return { ok: false, reason: "disabled", host };
+  }
+  if (!isValidProxy(af.proxy)) return { ok: false, reason: "no-proxy", host };
+  if (isBypassed(host, config.bypassList)) return { ok: false, reason: "bypassed", host };
+  if (isAlwaysProxied(host, af.alwaysProxy) || isSharedProxiedHost(host)) {
+    return { ok: true, reason: "always", host };
+  }
+  if (isDirectFailoverHost(host, includeSub)) return { ok: true, reason: "already", host };
+
+  const cooldownUntil = failover.cooldowns.get(host) || 0;
+  if (!opts.force && cooldownUntil > Date.now()) {
+    return { ok: false, reason: "cooldown", host, cooldownUntil };
+  }
+  if (!opts.force &&
+      !(await checkInternet({ maxAgeMs: CONNECTIVITY_FAILURE_CHECK_MAX_AGE_MS }))) {
+    // 断网/网络切换期间的失败不能算站点直连不可用
+    return { ok: false, reason: "offline", host };
+  }
+
+  failover.probing.add(host);
+  setTabState(tabId, "probing", host, failedUrl);
+  notifyPopup();
+
+  let ok = false;
+  let probeError = null;
+  try {
+    // 把该 host 临时并入 PAC（probing 也会被 applyAutoProxyLocked 纳入），
+    // 只在这一小段持锁，多个域名可以并发探测
+    await withProxyLock(() => applyAutoProxyLocked(config));
+    await sleep(120); // 给 Chrome 一点时间把新 PAC 应用到网络栈
+    ok = await probeCandidates(
+      buildProbeCandidates(failedUrl, host),
+      af.timeoutMs || 8000
+    );
+  } catch (e) {
+    probeError = e;
+    ok = false;
+  } finally {
+    failover.probing.delete(host);
+    try {
+      await withProxyLock(() => applyAutoProxyLocked(config));
+    } catch {
+      /* ignore */
+    }
+  }
+
+  if (ok) {
+    await activateFailover(tabId, failedUrl, host, config, {
+      reload: opts.reload,
+      fromTimeout: opts.fromTimeout,
+      fromSubresource: opts.fromSubresource
+    });
+    return { ok: true, host };
+  }
+
+  const until = Date.now() + (af.cooldownMs || 60 * 1000);
+  failover.cooldowns.set(host, until);
+  schedulePersist();
+  setTabState(
+    tabId,
+    "failed",
+    host,
+    failedUrl,
+    probeError ? String(probeError.message || probeError) : "VPN 探测未通过"
+  );
+  scheduleBadgeRefresh();
+  notifyPopup();
+  return {
+    ok: false,
+    reason: "probe-failed",
+    host,
+    cooldownUntil: until,
+    error: probeError ? String(probeError.message || probeError) : null
+  };
 }
 
 async function reloadTabForHost(tabId, failedUrl, host, af, opts = {}) {
   const maxReloads = Math.max(0, Number(af.maxAutoReloads ?? 2));
   const key = `${tabId}::${host}`;
-  const count = smart.reloads.get(key) || 0;
+  const count = failover.reloads.get(key) || 0;
   if (count >= maxReloads) return false;
-  smart.reloads.set(key, count + 1);
+  failover.reloads.set(key, count + 1);
 
   let tab;
   try {
@@ -1872,9 +1994,8 @@ function onNavigationStart(details) {
   // 本来就走代理 / 本来就不该走代理的，不用盯
   if (isBypassed(host, fastNav.bypassList)) return;
   if (isAlwaysProxied(host, fastNav.alwaysProxy)) return;
-  if (matchesSharedHost(host, fastNav.sharedDirect)) return;
   if (matchesSharedHost(host, fastNav.sharedProxy)) return;
-  if (isHostProxied(host, fastNav.includeSub)) return;
+  if (isDirectFailoverHost(host, fastNav.includeSub)) return;
 
   clearNavTimer(details.requestId);
   const rec = {
@@ -1906,13 +2027,10 @@ async function onNavigationTimeout(requestId) {
 
   const host = rec.host;
   if (isBypassed(host, config.bypassList)) return;
-  if (isSharedDirectHost(host)) return;
   if (isAlwaysProxied(host, af.alwaysProxy) || isSharedProxiedHost(host)) return;
-  if (isHostProxied(host, af.includeSubdomains !== false)) return;
-  if (smart.probing.has(host)) return;
-  if ((smart.cooldowns.get(host) || 0) > Date.now()) return;
-  const stableDirect = isDirectStable(host);
-  if (smart.recentFailures.has(host) && !stableDirect) return; // 已经报过错，交给错误路径处理
+  if (isDirectFailoverHost(host, af.includeSubdomains !== false)) return;
+  if (failover.probing.has(host) || failover.verifying.has(host)) return;
+  if ((failover.cooldowns.get(host) || 0) > Date.now()) return;
 
   // 本机没网时切换 VPN 没有意义
   if (!(await checkInternet({ maxAgeMs: CONNECTIVITY_FAILURE_CHECK_MAX_AGE_MS }))) return;
@@ -1928,15 +2046,10 @@ async function onNavigationTimeout(requestId) {
   const target = stripHash(rec.url);
   if (stripHash(tab.pendingUrl || "") !== target && stripHash(tab.url || "") !== target) return;
 
-  if (stableDirect) {
-    const failures = noteDirectFailure(host).count;
-    if (failures < DIRECT_STABLE_REQUIRED_FAILURES) return;
-  }
-
   // 标记这条请求：它稍后仍会以超时报错，不能用来判定“VPN 不可用”
   staleNavRequests.set(requestId, Date.now());
 
-  await probeAndCommit(rec.tabId, rec.url, host, {
+  await probeAndFailover(rec.tabId, rec.url, host, {
     reload: true,
     manual: false,
     fromTimeout: true
@@ -1947,10 +2060,9 @@ async function onNavigationTimeout(requestId) {
 function isTabProxied(tabId) {
   const h = tabMainHost.get(tabId);
   if (!h) return false;
-  if (matchesSharedHost(h, fastNav.sharedDirect)) return false;
   if (isAlwaysProxied(h, fastNav.alwaysProxy)) return true;
   if (matchesSharedHost(h, fastNav.sharedProxy)) return true;
-  return isHostProxied(h, fastNav.includeSub);
+  return isDirectFailoverHost(h, fastNav.includeSub);
 }
 
 /* 页面内的资源请求：主文档已在 VPN 上时，同样用短超时快速纳入代理 */
@@ -1964,10 +2076,9 @@ function onSubresourceStart(details) {
   if (!host) return;
   if (isBypassed(host, fastNav.bypassList)) return;
   if (isAlwaysProxied(host, fastNav.alwaysProxy)) return;
-  if (matchesSharedHost(host, fastNav.sharedDirect)) return;
   if (matchesSharedHost(host, fastNav.sharedProxy)) return;
-  if (isHostProxied(host, fastNav.includeSub)) return;
-  // 只有“这个页面本身已经走 VPN”时才激进学习它的资源域名，
+  if (isDirectFailoverHost(host, fastNav.includeSub)) return;
+  // 只有“这个页面本身已经走 VPN”时才把它的资源域名也纳入快速切换，
   // 避免普通直连页面里的慢资源被误判
   if (!isTabProxied(details.tabId)) return;
 
@@ -1997,28 +2108,23 @@ async function onSubresourceTimeout(requestId) {
 
   const host = rec.host;
   if (isBypassed(host, config.bypassList)) return;
-  if (isSharedDirectHost(host)) return;
   if (isAlwaysProxied(host, af.alwaysProxy) || isSharedProxiedHost(host)) return;
-  if (isHostProxied(host, af.includeSubdomains !== false)) return;
-  if (smart.probing.has(host)) return;
-  if ((smart.cooldowns.get(host) || 0) > Date.now()) return;
+  if (isDirectFailoverHost(host, af.includeSubdomains !== false)) return;
+  if (failover.probing.has(host) || failover.verifying.has(host)) return;
+  if ((failover.cooldowns.get(host) || 0) > Date.now()) return;
   if (!isTabProxied(rec.tabId)) return;
   if (!(await checkInternet({ maxAgeMs: CONNECTIVITY_FAILURE_CHECK_MAX_AGE_MS }))) return;
-  if (isDirectStable(host)) {
-    const failures = noteDirectFailure(host).count;
-    if (failures < DIRECT_STABLE_REQUIRED_FAILURES) return;
-  }
 
   staleNavRequests.set(requestId, Date.now());
 
-  await probeAndCommit(rec.tabId, rec.url, host, {
+  await probeAndFailover(rec.tabId, rec.url, host, {
     reload: false,
     manual: false,
     fromSubresource: true
   });
 }
 
-/* 学会新的资源域名后，把仍在加载的页面刷一次，让它重新走代理拿资源。
+/* 临时接管新的资源域名后，把仍在加载的页面刷一次，让它重新走代理拿资源。
  * 否则那条卡住的请求会一直挂到超时，页面看起来“加载不完”。 */
 function maybeReloadAfterSubresource(tabId) {
   if (tabId == null || tabId < 0) return;
@@ -2078,22 +2184,21 @@ const navDoneListener = details => {
 chrome.webRequest.onResponseStarted.addListener(navDoneListener, { urls: ["<all_urls>"] });
 chrome.webRequest.onCompleted.addListener(details => {
   clearNavTimer(details.requestId);
-  try {
-    recordDirectSuccessForRequest(details);
-  } catch {
-    /* ignore */
-  }
+  if (details.type !== "main_frame") return;
+  verifyDirectResponse(details).catch(e => {
+    console.warn("[SmartProxy] 直连响应可用性复核出错:", e);
+  });
 }, { urls: ["<all_urls>"] });
 chrome.webRequest.onBeforeRedirect.addListener(navDoneListener, { urls: ["<all_urls>"] });
 
 /* ---------- webRequest 失败监听 ---------- */
 function cleanupRuntimeMaps() {
   const now = Date.now();
-  for (const [h, until] of smart.cooldowns) {
-    if (until <= now) smart.cooldowns.delete(h);
+  for (const [h, until] of failover.cooldowns) {
+    if (until <= now) failover.cooldowns.delete(h);
   }
-  for (const [h, rec] of smart.recentFailures) {
-    if (now - rec.first > DIRECT_FAILURE_WINDOW_MS) smart.recentFailures.delete(h);
+  for (const [h, at] of failover.verifiedAt) {
+    if (now - at >= DIRECT_VERIFY_TTL_MS) failover.verifiedAt.delete(h);
   }
   for (const [id, ts] of staleNavRequests) {
     if (now - ts > 10 * 60 * 1000) staleNavRequests.delete(id);
@@ -2127,17 +2232,16 @@ async function handleProxiedFailure(details, host, config) {
     return;
   }
 
-  const owner = [...smart.hosts].find(p =>
+  const owner = [...failover.hosts].find(p =>
     p === host || (includeSub && host.length > p.length && host.endsWith("." + p))
   ) || host;
 
   // 刚提交代理时可能还有上一轮导航的迟到错误，忽略
-  const since = smart.committedAt.get(owner) || 0;
+  const since = failover.activatedAt.get(owner) || 0;
   if (Date.now() - since < 5000) return;
 
-  removeHostFromProxy(host, includeSub);
-  smart.cooldowns.set(owner, Date.now() + (af.cooldownMs || 60 * 1000));
-  smart.recentFailures.delete(host);
+  clearFailoverHost(host, includeSub);
+  failover.cooldowns.set(owner, Date.now() + (af.cooldownMs || 60 * 1000));
   schedulePersist();
   setTabState(details.tabId, "failed", host, details.url, "VPN 连不上该站点，已回退直连");
   scheduleBadgeRefresh();
@@ -2176,33 +2280,67 @@ async function handleRequestError(details) {
   const host = parsed.hostname.toLowerCase();
   if (!host) return;
   if (isBypassed(host, config.bypassList)) return;
-  if (isSharedDirectHost(host)) return;
   if (sameOrSubdomain(host, af.proxy.host)) return;
 
   if (isAlwaysProxied(host, af.alwaysProxy) || isSharedProxiedHost(host) ||
-      isHostProxied(host, af.includeSubdomains !== false)) {
+      isDirectFailoverHost(host, af.includeSubdomains !== false)) {
     await handleProxiedFailure(details, host, config);
     return;
   }
-  if (smart.probing.has(host)) return;
+  if (failover.probing.has(host) || failover.verifying.has(host)) return;
 
-  const cooldownUntil = smart.cooldowns.get(host) || 0;
+  const cooldownUntil = failover.cooldowns.get(host) || 0;
   if (cooldownUntil > now) return;
+
+  // 只处理主文档；页面本身已经在 VPN 上时，它的资源域名也可以临时接管
+  const mainFrame = details.type === "main_frame";
+  if (!mainFrame && !isTabProxied(details.tabId)) return;
 
   // 断网/网络切换期间的失败不作数，等网络恢复后再判断站点是否真的直连失败
   if (!(await checkInternet({ maxAgeMs: CONNECTIVITY_FAILURE_CHECK_MAX_AGE_MS }))) return;
 
-  // 非主文档请求需要同一 host 连续失败两次，过滤偶发噪音
-  const rec = noteDirectFailure(host, now);
-
-  // 主文档失败一次就探测；页面本身已经在 VPN 上时，它的资源域名也不必等第二次
-  const threshold = (details.type === "main_frame" || isTabProxied(details.tabId)) ? 1 : 2;
-  if (rec.count < threshold) return;
-
-  await probeAndCommit(details.tabId, details.url, host, {
-    reload: details.type === "main_frame",
-    manual: false
+  await probeAndFailover(details.tabId, details.url, host, {
+    reload: mainFrame
   });
+}
+
+/* 主文档直连拿到了 HTTP 响应（2xx/3xx/403/404/5xx 都算）：不再凭状态码
+ * 直接相信“直连成功”。按后端 classify_auto_rule_host 做直连 / 代理的响应签名
+ * 对照：直连 3 次可用且一致、代理也一致 → 直连可用；直连可用但响应和代理明显
+ * 不同（拦截页 / 地区门户 / 假直连成功）→ 临时走 VPN；直连不可用而代理可用 →
+ * 临时走 VPN；两边都不可用 → 保持原出口。 */
+async function verifyDirectResponse(details) {
+  if (!details || details.tabId == null || details.tabId < 0) return;
+  if (details.type !== "main_frame") return;
+  if (!/^https?:/i.test(details.url || "")) return;
+
+  const config = await getConfig();
+  const af = config.autoFallback || {};
+  if (!config.enabled || config.mode !== "auto_fallback" || af.enabled === false) return;
+  if (!isValidProxy(af.proxy)) return;
+
+  const parsed = safeUrl(details.url);
+  if (!parsed || (parsed.protocol !== "http:" && parsed.protocol !== "https:")) return;
+  const host = parsed.hostname.toLowerCase();
+  if (!host) return;
+  if (isBypassed(host, config.bypassList)) return;
+  if (sameOrSubdomain(host, af.proxy.host)) return;
+
+  // 已经在走代理（始终代理 / 后端共享规则 / 本次会话临时代理）的响应不是直连结果
+  if (isAlwaysProxied(host, af.alwaysProxy) || isSharedProxiedHost(host) ||
+      isDirectFailoverHost(host, af.includeSubdomains !== false)) {
+    return;
+  }
+  if (failover.probing.has(host) || failover.verifying.has(host)) return;
+  if ((failover.cooldowns.get(host) || 0) > Date.now()) return;
+
+  // TTL 内已经复核为直连可用就复用结果；服务端 5xx 例外，需要重新对照
+  if (isDirectVerified(host) && !(Number(details.statusCode) >= 500)) return;
+
+  // 断网期间的失败不作数；只有本机还能上网时才算站点直连不可用
+  if (!(await checkInternet({ maxAgeMs: CONNECTIVITY_FAILURE_CHECK_MAX_AGE_MS }))) return;
+
+  return await verifyDirectHost(details.tabId, details.url, host, { reload: true });
 }
 
 chrome.webRequest.onErrorOccurred.addListener(
@@ -2244,14 +2382,13 @@ async function getSmartStatus(tabId) {
     : "";
   const includeSub = af.includeSubdomains !== false;
   const bypassed = !!host && isBypassed(host, config.bypassList);
-  const sharedDirect = !!host && isSharedDirectHost(host);
   const alwaysProxied = !!host && isAlwaysProxied(host, af.alwaysProxy);
   const sharedProxied = !!host && isSharedProxiedHost(host);
-  const learned = !!host && isHostProxied(host, includeSub);
-  const proxied = !sharedDirect && (alwaysProxied || sharedProxied || learned);
-  const probing = !!host && smart.probing.has(host);
-  const cooldownUntil = host ? (smart.cooldowns.get(host) || 0) : 0;
-  const rawState = tabId != null ? smart.tabState.get(tabId) : null;
+  const sessionProxied = !!host && isDirectFailoverHost(host, includeSub);
+  const proxied = alwaysProxied || sharedProxied || sessionProxied;
+  const probing = !!host && (failover.probing.has(host) || failover.verifying.has(host));
+  const cooldownUntil = host ? (failover.cooldowns.get(host) || 0) : 0;
+  const rawState = tabId != null ? failover.tabState.get(tabId) : null;
   // 标签页当前页面已经变了，就不要再显示上一个站点的提示
   const st = rawState && rawState.host === host ? rawState : null;
 
@@ -2262,7 +2399,6 @@ async function getSmartStatus(tabId) {
   else if (!isValidProxy(af.proxy)) state = "no-proxy";
   else if (!host && url) state = "unsupported";
   else if (bypassed) state = "bypass";
-  else if (sharedDirect) state = "shared-direct";
   else if (probing) state = "probing";
   else if (proxied) state = "proxied";
   else if (cooldownUntil > Date.now()) state = "failed";
@@ -2274,9 +2410,8 @@ async function getSmartStatus(tabId) {
     state,
     proxied,
     alwaysProxied,          // 来自“始终代理”域名列表（不可从 popup 取消）
-    sharedDirect,           // 来自引用的分流规则（直连部分）
     sharedProxied,          // 来自引用的分流规则（分流部分，不可从 popup 取消）
-    learnedProxied: learned, // 失败探测后学习到的站点
+    sessionProxied,         // 直连经复核不可用、本次会话临时走代理的站点（不持久化）
     probing,
     cooldownUntil,
     message: st ? st.message : "",
@@ -2286,7 +2421,7 @@ async function getSmartStatus(tabId) {
     featureEnabled: af.enabled !== false,
     proxy: af.proxy || null,
     alwaysProxy: normalizeDomainList(af.alwaysProxy),
-    hosts: [...smart.hosts].sort()
+    hosts: [...failover.hosts].sort()
   };
 }
 
@@ -2301,15 +2436,6 @@ function matchRule(url, config, proxyHosts) {
 
   if (isBypassed(host, config.bypassList)) {
     return { matched: null, action: "DIRECT", reason: "命中绕过列表" };
-  }
-
-  // 引用规则的直连部分优先于本地代理规则：否则一条 *://*/* 的规则会让直连名单失效
-  if (isSharedDirectHost(host)) {
-    return {
-      matched: null,
-      action: "DIRECT",
-      reason: "命中引用分流规则的直连部分"
-    };
   }
 
   if (config.mode === "auto_fallback") {
@@ -2340,7 +2466,7 @@ function matchRule(url, config, proxyHosts) {
       return {
         matched: { name: "智能代理", proxy: af.proxy },
         action: proxyToString(af.proxy),
-        reason: "该站点已自动启用 VPN 代理"
+        reason: "该站点直连经复核不可用，本次会话临时走 VPN 代理"
       };
     }
     return {
@@ -2395,12 +2521,7 @@ chrome.runtime.onInstalled.addListener(async () => {
       await chrome.storage.local.set({ config: migrated });
     }
 
-    smart.hosts.clear();
-    smart.cooldowns.clear();
-    smart.committedAt.clear();
-    smart.tabState.clear();
-    smart.reloads.clear();
-    smart.recentFailures.clear();
+    clearAllFailoverState();
     schedulePersist();
     await applyProxy();
   } catch (e) {
@@ -2411,12 +2532,7 @@ chrome.runtime.onInstalled.addListener(async () => {
 chrome.runtime.onStartup.addListener(async () => {
   await stateReady;
   // 每次浏览器启动都回到“全部直连”，需要时再自动启用
-  smart.hosts.clear();
-  smart.cooldowns.clear();
-  smart.committedAt.clear();
-  smart.tabState.clear();
-  smart.reloads.clear();
-  smart.recentFailures.clear();
+  clearAllFailoverState();
   schedulePersist();
   try {
     await applyProxy();
@@ -2427,6 +2543,8 @@ chrome.runtime.onStartup.addListener(async () => {
 
 chrome.storage.onChanged.addListener((changes, area) => {
   if (area === "local" && changes.config) {
+    // 配置变了，旧的“直连已复核”结论不再可信，重新复核
+    failover.verifiedAt.clear();
     applyProxy().catch(e => console.warn("[Proxy] 配置变更后应用失败:", e));
     reconcileRuleShare().catch(e => console.warn("[RuleShare] 配置变更后检查同步失败:", e));
   }
@@ -2454,7 +2572,7 @@ chrome.tabs.onCreated.addListener(() => {
 
 chrome.tabs.onRemoved.addListener(tabId => {
   scheduleBadgeRefresh();
-  smart.tabState.delete(tabId);
+  failover.tabState.delete(tabId);
   tabMainHost.delete(tabId);
   subReloadAt.delete(tabId);
   subReloadCount.delete(tabId);
@@ -2464,8 +2582,8 @@ chrome.tabs.onRemoved.addListener(tabId => {
     subReloadPlan.delete(tabId);
   }
   const prefix = tabId + "::";
-  for (const key of [...smart.reloads.keys()]) {
-    if (key.startsWith(prefix)) smart.reloads.delete(key);
+  for (const key of [...failover.reloads.keys()]) {
+    if (key.startsWith(prefix)) failover.reloads.delete(key);
   }
   notifyPopup();
 });
@@ -2473,9 +2591,9 @@ chrome.tabs.onRemoved.addListener(tabId => {
 chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
   if (!changeInfo || !changeInfo.url) return;
   scheduleBadgeRefresh();
-  const st = smart.tabState.get(tabId);
+  const st = failover.tabState.get(tabId);
   if (st && st.host && st.host !== safeHost(changeInfo.url)) {
-    smart.tabState.delete(tabId);
+    failover.tabState.delete(tabId);
     notifyPopup();
   }
 });
@@ -2553,7 +2671,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 
       if (type === "matchUrl") {
         const config = await getConfig();
-        sendResponse(matchRule(msg.url, config, [...smart.hosts]));
+        sendResponse(matchRule(msg.url, config, [...failover.hosts]));
         return;
       }
 
@@ -2567,7 +2685,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           });
           return;
         }
-        const result = matchRule(tab.url, config, [...smart.hosts]);
+        const result = matchRule(tab.url, config, [...failover.hosts]);
         sendResponse({
           ...result,
           tabUrl: tab.url,
@@ -2585,7 +2703,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       if (type === "getSmartHosts") {
         const config = await getConfig();
         sendResponse({
-          hosts: [...smart.hosts].sort(),
+          hosts: [...failover.hosts].sort(),
           proxy: config.autoFallback ? config.autoFallback.proxy : null
         });
         return;
@@ -2594,7 +2712,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       if (type === "removeSmartHost") {
         const config = await getConfig();
         const includeSub = config.autoFallback ? config.autoFallback.includeSubdomains !== false : true;
-        const removed = removeHostFromProxy(msg.host, includeSub);
+        const removed = clearFailoverHost(msg.host, includeSub);
         if (removed) {
           schedulePersist();
           await applyProxy();
@@ -2605,11 +2723,12 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       }
 
       if (type === "clearSmartHosts") {
-        const had = smart.hosts.size > 0;
-        smart.hosts.clear();
-        smart.cooldowns.clear();
-        smart.committedAt.clear();
-        smart.tabState.clear();
+        const had = failover.hosts.size > 0;
+        failover.hosts.clear();
+        failover.cooldowns.clear();
+        failover.activatedAt.clear();
+        failover.verifiedAt.clear();
+        failover.tabState.clear();
         schedulePersist();
         await applyProxy();
         notifyPopup();
@@ -2628,14 +2747,14 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         }
 
         if (msg.enable) {
-          const result = await probeAndCommit(status.tabId, status.url, status.host, {
+          const result = await probeAndFailover(status.tabId, status.url, status.host, {
             reload: true,
             manual: true,
             force: true
           });
           sendResponse({ ...result, status: await getSmartStatus(status.tabId) });
         } else {
-          const removed = removeHostFromProxy(status.host, includeSub);
+          const removed = clearFailoverHost(status.host, includeSub);
           if (removed) {
             schedulePersist();
             await applyProxy();

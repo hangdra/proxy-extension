@@ -199,15 +199,19 @@ globalThis.__bg = {
   getSmartStatus,
   matchRule,
   resolveSharedProxy,
-  smart,
+  failover,
   fastNav,
   checkInternet,
-  probeAndCommit,
-  noteDirectFailure,
-  recordDirectSuccess,
-  recordDirectSuccessForRequest,
-  isDirectStable,
-  isDirectPolicyHost
+  probeAndFailover,
+  verifyDirectHost,
+  verifyDirectResponse,
+  fetchSignature,
+  probeResponseUsable,
+  responseSignatureMatches,
+  isDirectVerified,
+  isDirectFailoverHost,
+  handleRequestError,
+  CONNECTIVITY_ERRORS
 };
 `;
 
@@ -252,6 +256,29 @@ export function findProxy(pac, url) {
   const host = new URL(url).hostname.toLowerCase();
   const fn = new Function("url", "host", pac + "\nreturn FindProxyForURL(url, host);");
   return fn(url, host);
+}
+
+/* 最新一次 chrome.proxy.settings.set/clear 之后，这个 URL 是否会走代理。
+ * 测试里的 fetch mock 用它模拟“浏览器当前 PAC 的实际路由”。 */
+export function routeViaProxy(mock, url) {
+  for (let i = mock.proxyCalls.length - 1; i >= 0; i--) {
+    const call = mock.proxyCalls[i];
+    if (!call) continue;
+    if (call.cleared) return false;
+    const value = call.value;
+    if (!value) continue;
+    if (value.mode === "direct") return false;
+    if (value.mode === "pac_script") {
+      try {
+        return findProxy(value.pacScript.data, url) !== "DIRECT";
+      } catch {
+        return false;
+      }
+    }
+    if (value.mode === "fixed_servers") return true;
+    if (value.mode === "auto_detect" || value.mode === "system") return false;
+  }
+  return false;
 }
 
 export function baseConfig(overrides = {}) {

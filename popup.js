@@ -84,9 +84,9 @@ function render() {
     status.textContent = "未启用（系统默认网络）";
     status.classList.remove("on");
   } else if (isAuto) {
-    const learned = ((smartStatus && smartStatus.hosts) || []).length;
+    const sessionCount = ((smartStatus && smartStatus.hosts) || []).length;
     const always = (af.alwaysProxy || []).length;
-    status.textContent = `已启用 · 智能按需 · 失败学习 ${learned} 个 · 始终代理 ${always} 个域名`;
+    status.textContent = `已启用 · 智能按需 · 本次会话临时代理 ${sessionCount} 个 · 始终代理 ${always} 个域名`;
     status.classList.add("on");
   } else {
     status.textContent = `已启用 · ${MODE_LABELS[currentConfig.mode] || currentConfig.mode} · ${enabledRules.length} 条规则`;
@@ -155,17 +155,16 @@ function renderSmart() {
     "no-proxy": ["没有配置 VPN 代理，请先在高级配置里填写", "fail"],
     unsupported: ["当前页面不是 HTTP(S) 页面，无法使用站点代理", "muted"],
     bypass: ["该站点在绕过列表中，始终直连", "muted"],
-    "shared-direct": ["该站点被「引用分流规则」设为直连", "muted"],
     probing: ["正在通过 VPN 探测该站点…", "probing"],
-    proxied: ["已为该站点启用 VPN 代理", "ok"],
+    proxied: ["该站点直连经复核不可用，本次会话临时走 VPN 代理", "ok"],
     failed: ["VPN 探测未通过，暂时回退直连", "fail"],
-    direct: ["默认直连；连接失败时会自动尝试 VPN", "muted"]
+    direct: ["默认直连；直连不可用时会自动复核并尝试 VPN", "muted"]
   }[s.state] || [s.state, ""];
 
   let text = info[0];
-  if (s.state === "proxied" && s.alwaysProxied && !s.learnedProxied) {
+  if (s.state === "proxied" && s.alwaysProxied) {
     text = "该域名在「始终走代理」列表中，直接走 VPN";
-  } else if (s.state === "proxied" && s.sharedProxied && !s.learnedProxied) {
+  } else if (s.state === "proxied" && s.sharedProxied) {
     text = "该站点由「引用分流规则」设为走 VPN";
   }
   if (s.state === "failed" && s.cooldownUntil > Date.now()) {
@@ -187,13 +186,11 @@ function renderSmart() {
   const featureUsable = s.enabled && s.mode === "auto_fallback" && s.featureEnabled && s.proxy && s.proxy.host;
   const hasHost = !!s.host;
   const isErrorPage = /^chrome-error:/.test(s.url || "");
-  // 引用规则明确要求直连的站点，手动“尝试 VPN / 测试 VPN”没有意义
-  const sharedDirect = !!s.sharedDirect;
 
-  btnEnable.disabled = !featureUsable || !hasHost || s.probing || s.proxied || sharedDirect || isErrorPage;
+  btnEnable.disabled = !featureUsable || !hasHost || s.probing || s.proxied || isErrorPage;
   // “始终代理”的域名和引用规则来自静态配置，不能从 popup 取消
   btnDisable.disabled = !hasHost || !s.proxied || s.alwaysProxied || s.sharedProxied;
-  btnTest.disabled = !featureUsable || !hasHost || s.probing || sharedDirect;
+  btnTest.disabled = !featureUsable || !hasHost || s.probing;
 
   btnEnable.textContent = s.proxied ? "已启用 VPN" : "立即尝试 VPN";
 

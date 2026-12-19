@@ -47,20 +47,18 @@ test("options page renders the rule share url, status and preview", async () => 
   assert.equal(elements.get("ruleShareUrl").value, SHARE_URL);
 
   const status = elements.get("ruleShareStatus");
-  assert.match(status.textContent, /直连 2 条/);
-  assert.match(status.textContent, /分流 3 条/);
+  assert.match(status.textContent, /代理规则 3 条/);
   assert.equal(status.className, "share-status ok");
 
   const preview = elements.get("ruleSharePreview");
   assert.equal(preview.children.length, 1);
-  assert.match(preview.children[0].children[0].textContent, /直连 2 · 分流 3/);
+  assert.match(preview.children[0].children[0].textContent, /查看已同步的代理规则（3 条）/);
 
-  // 列表内容用 textContent 渲染，不拼 HTML
+  // 只展示实际同步的代理规则（后台的直连规则不再下发，也不展示）
   const cols = preview.children[0].children[1];
-  assert.equal(cols.className, "share-cols");
-  assert.equal(cols.children.length, 2);
-  assert.equal(cols.children[0].children[0].textContent, "直连（2 条）");
-  assert.equal(cols.children[1].children[0].textContent, "分流（3 条）");
+  assert.equal(cols.className, "share-col");
+  assert.equal(cols.children[0].textContent, "代理规则（3 条）");
+  assert.equal(cols.children[1].children.length, 3);
 });
 
 test("options page shows sync errors and keeps the last counts", async () => {
@@ -76,7 +74,7 @@ test("options page shows sync errors and keeps the last counts", async () => {
 
   const status = elements.get("ruleShareStatus");
   assert.match(status.textContent, /同步失败：接口返回 HTTP 503/);
-  assert.match(status.textContent, /保留上次成功同步的规则/);
+  assert.match(status.textContent, /保留上次成功同步的代理规则/);
   assert.equal(status.className, "share-status err");
 });
 
@@ -115,8 +113,7 @@ test("sync button sends the typed url and refreshes the status", async () => {
   assert.equal(mock.storage.config.ruleShare.url, SHARE_URL);
 
   const status = elements.get("ruleShareStatus");
-  assert.match(status.textContent, /直连 1 条/);
-  assert.match(status.textContent, /分流 2 条/);
+  assert.match(status.textContent, /代理规则 2 条/);
   assert.equal(button.disabled, false);
   assert.equal(button.textContent, "立即同步");
 });
@@ -142,8 +139,7 @@ test("ruleShareChanged message refreshes the displayed state", async () => {
   await settle(30);
 
   const status = elements.get("ruleShareStatus");
-  assert.match(status.textContent, /直连 7 条/);
-  assert.match(status.textContent, /分流 9 条/);
+  assert.match(status.textContent, /代理规则 9 条/);
 });
 
 test("reset clears the rule share address and state", async () => {

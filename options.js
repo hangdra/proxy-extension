@@ -148,7 +148,7 @@ function renderRules() {
 function renderRuleShare() {
   const st = ruleShareState && typeof ruleShareState === "object" ? ruleShareState : {};
   const counts = st.counts || { direct: 0, proxy: 0 };
-  const total = (counts.direct || 0) + (counts.proxy || 0);
+  const proxyCount = Number(counts.proxy) || 0;
 
   const status = document.getElementById("ruleShareStatus");
   let text = "";
@@ -156,10 +156,10 @@ function renderRuleShare() {
 
   if (st.error) {
     text = "同步失败：" + st.error;
-    if (total > 0) text += "（保留上次成功同步的规则）";
+    if (proxyCount > 0) text += "（保留上次成功同步的代理规则）";
     cls += " err";
   } else if (st.fetchedAt) {
-    text = `上次同步：${formatDateTime(st.fetchedAt)} · 直连 ${counts.direct} 条 · 分流 ${counts.proxy} 条`;
+    text = `上次同步：${formatDateTime(st.fetchedAt)} · 代理规则 ${proxyCount} 条`;
     if (st.ignored > 0) text += ` · 忽略 ${st.ignored} 条无效规则`;
     cls += " ok";
   } else if (st.lastAttemptAt) {
@@ -172,58 +172,49 @@ function renderRuleShare() {
 
   const box = document.getElementById("ruleSharePreview");
   box.innerHTML = "";
-  if (total === 0) return;
+  if (proxyCount === 0) return;
 
   const details = document.createElement("details");
   const summary = document.createElement("summary");
-  summary.textContent = `查看已同步规则（直连 ${counts.direct} · 分流 ${counts.proxy}）`;
+  summary.textContent = `查看已同步的代理规则（${proxyCount} 条）`;
   details.appendChild(summary);
 
-  const cols = document.createElement("div");
-  cols.className = "share-cols";
+  const list = Array.isArray(st.preview && st.preview.proxy) ? st.preview.proxy : [];
+  const col = document.createElement("div");
+  col.className = "share-col";
 
-  [["direct", "直连"], ["proxy", "分流"]].forEach(([key, label]) => {
-    const totalCount = counts[key] || 0;
-    const list = Array.isArray(st.preview && st.preview[key]) ? st.preview[key] : [];
-    const col = document.createElement("div");
-    col.className = "share-col";
+  const head = document.createElement("h3");
+  head.textContent = `代理规则（${proxyCount} 条）`;
+  col.appendChild(head);
 
-    const head = document.createElement("h3");
-    head.textContent = `${label}（${totalCount} 条）`;
-    col.appendChild(head);
-
-    const listEl = document.createElement("div");
-    listEl.className = "share-list";
-    list.forEach(rule => {
-      const row = document.createElement("div");
-      row.className = "share-item";
-      const typeEl = document.createElement("span");
-      typeEl.className = "share-type";
-      typeEl.textContent = rule.type;
-      const valueEl = document.createElement("span");
-      valueEl.textContent = rule.value;
-      row.appendChild(typeEl);
-      row.appendChild(valueEl);
-      listEl.appendChild(row);
-    });
-    if (totalCount > list.length) {
-      const more = document.createElement("div");
-      more.className = "share-more";
-      more.textContent = `…还有 ${totalCount - list.length} 条（仅显示前 ${list.length} 条）`;
-      listEl.appendChild(more);
-    }
-    if (list.length === 0) {
-      const empty = document.createElement("div");
-      empty.className = "share-more";
-      empty.textContent = "无";
-      listEl.appendChild(empty);
-    }
-
-    col.appendChild(listEl);
-    cols.appendChild(col);
+  const listEl = document.createElement("div");
+  listEl.className = "share-list";
+  list.forEach(rule => {
+    const row = document.createElement("div");
+    row.className = "share-item";
+    const typeEl = document.createElement("span");
+    typeEl.className = "share-type";
+    typeEl.textContent = rule.type;
+    const valueEl = document.createElement("span");
+    valueEl.textContent = rule.value;
+    row.appendChild(typeEl);
+    row.appendChild(valueEl);
+    listEl.appendChild(row);
   });
-
-  details.appendChild(cols);
+  if (proxyCount > list.length) {
+    const more = document.createElement("div");
+    more.className = "share-more";
+    more.textContent = `…还有 ${proxyCount - list.length} 条（仅显示前 ${list.length} 条）`;
+    listEl.appendChild(more);
+  }
+  if (list.length === 0) {
+    const empty = document.createElement("div");
+    empty.className = "share-more";
+    empty.textContent = "无";
+    listEl.appendChild(empty);
+  }
+  col.appendChild(listEl);
+  details.appendChild(col);
   box.appendChild(details);
 }
 
@@ -255,7 +246,7 @@ async function doRuleShareSync() {
   btn.textContent = "立即同步";
 
   if (res && res.ok) {
-    showToast(`同步成功：直连 ${res.counts.direct} 条，分流 ${res.counts.proxy} 条`);
+    showToast(`同步成功：代理规则 ${res.counts.proxy} 条`);
   } else if (res && res.cleared) {
     showToast("已清空引用的分流规则");
   } else if (res && res.reason === "empty-url") {
@@ -272,7 +263,7 @@ async function renderSmartHosts() {
 
   box.innerHTML = "";
   if (hosts.length === 0) {
-    box.innerHTML = `<div class="empty">还没有站点被自动启用代理。访问失败的站点会出现在这里。</div>`;
+    box.innerHTML = `<div class="empty">本次会话还没有临时代管的站点。直连经复核不可用时才会临时走 VPN，不会写入配置。</div>`;
     document.getElementById("btnClearHosts").disabled = true;
     return;
   }
@@ -401,7 +392,7 @@ document.getElementById("smartHostList").addEventListener("click", async (e) => 
 document.getElementById("btnClearHosts").addEventListener("click", async () => {
   await send({ type: "clearSmartHosts" });
   await renderSmartHosts();
-  showToast("已清除所有自动代理站点");
+  showToast("已清除本次会话的临时代理站点");
 });
 
 document.getElementById("save").addEventListener("click", async () => {

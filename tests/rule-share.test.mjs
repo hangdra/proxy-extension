@@ -74,7 +74,7 @@ test("normalizeShareRule accepts all four documented types", async () => {
   assert.equal(normalize({ type: "domain", value: "" }), null);
 });
 
-test("sanitizeShareRules de-duplicates, sorts and ignores invalid entries", async () => {
+test("sanitizeShareRules syncs only proxy rules, de-duplicates, sorts and ignores invalid entries", async () => {
   const { bg } = await loadBackground({ config: baseConfig() });
   const result = bg.sanitizeShareRules({
     direct: [
@@ -84,20 +84,27 @@ test("sanitizeShareRules de-duplicates, sorts and ignores invalid entries", asyn
       { type: "nope", value: "x" },
       null
     ],
-    proxy: [{ type: "domain-suffix", value: "proxy.example" }]
+    proxy: [
+      { type: "domain-suffix", value: "proxy.example" },
+      { type: "domain", value: "b.example" },
+      { type: "domain", value: "a.example" },
+      { type: "domain", value: "a.example" },
+      { type: "nope", value: "x" },
+      null
+    ]
   });
 
-  assert.deepEqual(clone(result.rules.direct), [
-    { type: "domain", value: "a.example" },
-    { type: "domain", value: "b.example" }
-  ]);
+  // 后台下发的直连规则一律不同步
+  assert.deepEqual(clone(result.rules.direct), []);
   assert.deepEqual(clone(result.rules.proxy), [
+    { type: "domain", value: "a.example" },
+    { type: "domain", value: "b.example" },
     { type: "domain-suffix", value: "proxy.example" }
   ]);
   assert.equal(result.ignored, 2);
 });
 
-test("auto PAC merges shared direct/proxy with local rules and honors precedence", async () => {
+test("auto PAC ignores shared direct rules and only honors shared proxy rules", async () => {
   const config = baseConfig({
     bypassList: ["local-direct.example"],
     autoFallback: {
@@ -124,23 +131,16 @@ test("auto PAC merges shared direct/proxy with local rules and honors precedence
 
   const synced = await bg.syncRuleShare({ url: SHARE_URL, force: true });
   assert.equal(synced.ok, true);
+  assert.deepEqual(clone(synced.counts), { direct: 0, proxy: 3 });
 
   const pac = bg.buildAutoPac(await bg.getConfig(), []);
 
   // 本地绕过列表最优先
   assert.equal(findProxy(pac, "http://sub.local-direct.example/"), "DIRECT");
 
-  // 引用规则的直连部分：domain-suffix / domain / keyword / ip-cidr
-  assert.equal(findProxy(pac, "http://localhost/"), "DIRECT");
-  assert.equal(findProxy(pac, "http://a.suffix.direct.example/"), "DIRECT");
-  assert.equal(findProxy(pac, "http://exact.direct.example/"), "DIRECT");
-  assert.equal(findProxy(pac, "http://my-direct-kw-site.example/"), "DIRECT");
-  assert.equal(findProxy(pac, "http://127.0.0.1/"), "DIRECT");
-
-  // 直连优先于本地“始终代理”和引用规则的分流部分
-  assert.equal(findProxy(pac, "http://conflict.example/"), "DIRECT");
-  // 直连也优先于本地“始终代理”
-  assert.equal(findProxy(pac, "http://local-proxy.example/"), "DIRECT");
+  // 后台的直连规则不再同步，不能压过本地“始终代理”
+  assert.equal(findProxy(pac, "http://local-proxy.example/"), "PROXY 127.0.0.1:7890");
+  assert.equal(findProxy(pac, "http://conflict.example/"), "PROXY 127.0.0.1:7890");
 
   // 引用规则的分流部分
   assert.equal(findProxy(pac, "http://a.proxy.example/"), "PROXY 127.0.0.1:7890");
@@ -170,7 +170,7 @@ test("auto PAC handles IPv4 and IPv6 CIDR rules", async () => {
 
   const res = await bg.syncRuleShare({ url: SHARE_URL, force: true });
   assert.equal(res.ok, true);
-  assert.deepEqual(clone(res.counts), { direct: 4, proxy: 2 });
+  assert.deepEqual(clone(res.counts), { direct: 0, proxy: 2 });
 
   const pac = bg.buildAutoPac(await bg.getConfig(), []);
   assert.equal(findProxy(pac, "http://127.0.0.1/"), "DIRECT");
@@ -183,7 +183,7 @@ test("auto PAC handles IPv4 and IPv6 CIDR rules", async () => {
   assert.equal(findProxy(pac, "http://[fec0::1]/"), "DIRECT");
 });
 
-test("pac_script PAC adds shared rules without replacing local rules", async () => {
+test("pac_script PAC merges shared proxy rules and ignores shared direct rules", async () => {
   const config = baseConfig({
     mode: "pac_script",
     rules: [{
@@ -216,8 +216,8 @@ test("pac_script PAC adds shared rules without replacing local rules", async () 
   const current = await bg.getConfig();
   const pac = bg.buildRulePac(current);
 
-  // 引用规则的直连部分优先于本地 catch-all 规则
-  assert.equal(findProxy(pac, "http://a.direct.example/"), "DIRECT");
+  // 后台直连规则不再同步：本地 catch-all 规则照常生效，不会被直连名单抢走
+  assert.equal(findProxy(pac, "http://a.direct.example/"), "SOCKS5 127.0.0.1:1080");
   // 本地绕过列表同样优先
   assert.equal(findProxy(pac, "http://bypass.example/"), "DIRECT");
   // 本地显式规则优先于引用规则的分流部分
@@ -251,24 +251,24 @@ test("successful sync stores rules, persists state and keeps a one-minute alarm"
 
   const result = await bg.syncRuleShare({ url: SHARE_URL, force: true });
   assert.equal(result.ok, true);
-  assert.deepEqual(clone(result.counts), { direct: 5, proxy: 2 });
+  assert.deepEqual(clone(result.counts), { direct: 0, proxy: 2 });
   assert.equal(calls >= 1, true);
 
   assert.equal(bg.ruleShare.url, SHARE_URL);
   assert.ok(bg.ruleShare.fetchedAt > 0);
-  assert.equal(bg.ruleShare.rules.direct.length, 5);
+  assert.equal(bg.ruleShare.rules.direct.length, 0);
   assert.equal(bg.ruleShare.rules.proxy.length, 2);
 
   const saved = mock.local.ruleShareState;
   assert.equal(saved.url, SHARE_URL);
-  assert.equal(saved.rules.direct.length, 5);
+  assert.equal(saved.rules.direct.length, 0);
   assert.equal(saved.rules.proxy.length, 2);
 
   // 同步成功后应该真的把共享规则写进了 PAC
   const pacCalls = mock.proxyCalls.filter(call => call.value && call.value.mode === "pac_script");
   assert.ok(pacCalls.length > 0, "should write a PAC after sync");
   const pacData = pacCalls[pacCalls.length - 1].value.pacScript.data;
-  assert.match(pacData, /var sharedDirect/);
+  assert.doesNotMatch(pacData, /var sharedDirect/);
   assert.match(pacData, /var sharedProxy/);
   assert.match(pacData, /proxy\.example/);
 
@@ -290,8 +290,8 @@ test("rule share request reports hosts the browser failed to reach directly", as
       return jsonResponse({ direct: [{ type: "domain", value: "keep.example" }], proxy: [] });
     }
   });
-  bg.smart.hosts.add("camo.githubusercontent.com");
-  bg.smart.hosts.add("avatars.githubusercontent.com");
+  bg.failover.hosts.add("camo.githubusercontent.com");
+  bg.failover.hosts.add("avatars.githubusercontent.com");
 
   const res = await bg.syncRuleShare({ url: SHARE_URL, force: true });
   assert.equal(res.ok, true);
@@ -301,7 +301,7 @@ test("rule share request reports hosts the browser failed to reach directly", as
   );
 });
 
-test("empty, invalid or failed responses never replace the last good rules", async () => {
+test("invalid or failed responses never replace the last good proxy rules", async () => {
   const config = baseConfig({ ruleShare: { url: SHARE_URL } });
   let mode = "good";
 
@@ -309,26 +309,26 @@ test("empty, invalid or failed responses never replace the last good rules", asy
     config,
     fetchImpl: async () => {
       if (mode === "good") {
-        return jsonResponse({ direct: [{ type: "domain", value: "keep.example" }], proxy: [] });
+        return jsonResponse({ proxy: [{ type: "domain", value: "keep.example" }] });
       }
-      if (mode === "empty") return jsonResponse({ direct: [], proxy: [] });
       if (mode === "http-error") return new Response("boom", { status: 503 });
       if (mode === "invalid-json") return new Response("not json", { status: 200 });
       if (mode === "bad-shape") return jsonResponse({ direct: "oops" });
+      if (mode === "bad-proxy") return jsonResponse({ proxy: "oops" });
       throw new Error("network down");
     }
   });
 
   const first = await bg.syncRuleShare({ url: SHARE_URL, force: true });
   assert.equal(first.ok, true);
-  const goodDirect = clone(bg.ruleShare.rules.direct);
+  const goodProxy = clone(bg.ruleShare.rules.proxy);
   const goodFetchedAt = bg.ruleShare.fetchedAt;
 
   const expectations = [
-    ["empty", /没有返回有效规则/],
     ["http-error", /HTTP 503/],
     ["invalid-json", /不是合法 JSON/],
-    ["bad-shape", /direct 字段不是数组/],
+    ["bad-shape", /proxy 字段不是数组/],
+    ["bad-proxy", /proxy 字段不是数组/],
     ["network", /请求失败/]
   ];
 
@@ -337,9 +337,36 @@ test("empty, invalid or failed responses never replace the last good rules", asy
     const res = await bg.syncRuleShare({ url: SHARE_URL, force: true });
     assert.equal(res.ok, false, `mode=${nextMode} should fail`);
     assert.match(res.error, pattern, `mode=${nextMode} error`);
-    assert.deepEqual(clone(bg.ruleShare.rules.direct), goodDirect, `mode=${nextMode} keeps rules`);
+    assert.deepEqual(clone(bg.ruleShare.rules.proxy), goodProxy, `mode=${nextMode} keeps rules`);
     assert.equal(bg.ruleShare.fetchedAt, goodFetchedAt, `mode=${nextMode} keeps fetchedAt`);
   }
+});
+
+test("empty proxy list clears old shared proxy rules instead of keeping stale entries", async () => {
+  const config = baseConfig({ ruleShare: { url: SHARE_URL } });
+  let empty = false;
+  const { bg } = await loadBackground({
+    config,
+    fetchImpl: async () => jsonResponse(empty
+      ? { direct: [], proxy: [] }
+      : { direct: [{ type: "domain", value: "learned-direct.example" }],
+          proxy: [{ type: "domain", value: "old-proxy.example" }] })
+  });
+
+  const first = await bg.syncRuleShare({ url: SHARE_URL, force: true });
+  assert.equal(first.ok, true);
+  assert.deepEqual(clone(bg.ruleShare.rules.proxy), [
+    { type: "domain", value: "old-proxy.example" }
+  ]);
+  // 后台下发的直连学习规则不进入同步结果
+  assert.deepEqual(clone(bg.ruleShare.rules.direct), []);
+
+  empty = true;
+  const second = await bg.syncRuleShare({ url: SHARE_URL, force: true });
+  assert.equal(second.ok, true);
+  assert.deepEqual(clone(second.counts), { direct: 0, proxy: 0 });
+  assert.equal(bg.ruleShare.rules.proxy.length, 0);
+  assert.equal(bg.ruleShare.rules.direct.length, 0);
 });
 
 test("clearing the url removes synced rules and the alarm", async () => {
@@ -378,14 +405,15 @@ test("manual sync message saves the url and getRuleShareState reports counts", a
 
   const res = await mock.sendMessage({ type: "syncRuleShare", url: SHARE_URL, persist: true });
   assert.equal(res.ok, true);
-  assert.deepEqual(clone(res.counts), { direct: 5, proxy: 2 });
+  assert.deepEqual(clone(res.counts), { direct: 0, proxy: 2 });
   assert.equal(mock.local.config.ruleShare.url, SHARE_URL);
 
   const state = await mock.sendMessage({ type: "getRuleShareState" });
   assert.equal(state.url, SHARE_URL);
-  assert.equal(state.counts.direct, 5);
+  assert.equal(state.counts.direct, 0);
   assert.equal(state.counts.proxy, 2);
-  assert.equal(state.preview.direct[0].type, "domain");
+  assert.equal(state.preview.direct.length, 0);
+  assert.equal(state.preview.proxy.length, 2);
   assert.ok(state.fetchedAt > 0);
 
   // 再次保存同一个地址不应触发额外的立即同步
@@ -394,7 +422,7 @@ test("manual sync message saves the url and getRuleShareState reports counts", a
   assert.equal(bg.ruleShare.url, SHARE_URL);
 });
 
-test("smart status and matching reflect shared rules", async () => {
+test("smart status and matching use shared proxy rules but ignore shared direct rules", async () => {
   const config = baseConfig({ ruleShare: { url: SHARE_URL } });
   const { bg, mock } = await loadBackground({
     config,
@@ -412,8 +440,8 @@ test("smart status and matching reflect shared rules", async () => {
   ];
 
   const direct = await bg.getSmartStatus(1);
-  assert.equal(direct.state, "shared-direct");
-  assert.equal(direct.sharedDirect, true);
+  assert.equal(direct.state, "direct");
+  assert.equal(direct.sharedDirect, undefined);
   assert.equal(direct.proxied, false);
 
   const proxied = await bg.getSmartStatus(2);
@@ -429,7 +457,7 @@ test("smart status and matching reflect shared rules", async () => {
   const cfg = await bg.getConfig();
   const matchDirect = bg.matchRule("https://direct.example/page", cfg, []);
   assert.equal(matchDirect.action, "DIRECT");
-  assert.match(matchDirect.reason, /引用分流规则/);
+  assert.match(matchDirect.reason, /默认直连/);
 
   const matchProxy = bg.matchRule("https://a.proxy.example/page", cfg, []);
   assert.equal(matchProxy.action, "http://127.0.0.1:7890");
@@ -490,7 +518,7 @@ test("failed sync keeps the old url/rules and reports the attempted url", async 
     config,
     fetchImpl: async () => {
       if (fail) throw new Error("network down");
-      return jsonResponse({ direct: [{ type: "domain", value: "old.example" }], proxy: [] });
+      return jsonResponse({ proxy: [{ type: "domain", value: "old.example" }] });
     }
   });
 
@@ -502,6 +530,25 @@ test("failed sync keeps the old url/rules and reports the attempted url", async 
   assert.equal(res.ok, false);
   assert.equal(bg.ruleShare.url, SHARE_URL, "rules still come from the old url");
   assert.equal(bg.ruleShare.lastAttemptUrl, nextUrl);
-  assert.equal(bg.ruleShare.rules.direct[0].value, "old.example");
+  assert.equal(bg.ruleShare.rules.proxy[0].value, "old.example");
   assert.match(bg.ruleShare.error, /请求失败/);
+});
+
+test("shared direct rules from an old backend cannot block direct-failure temporary failover", async () => {
+  const { bg } = await loadBackground({
+    config: baseConfig({ ruleShare: { url: SHARE_URL } }),
+    fetchImpl: async () => jsonResponse({
+      direct: [{ type: "domain-suffix", value: "b111.net" }],
+      proxy: []
+    })
+  });
+
+  const synced = await bg.syncRuleShare({ url: SHARE_URL, force: true });
+  assert.equal(synced.ok, true);
+  assert.deepEqual(clone(bg.ruleShare.rules.direct), []);
+  assert.deepEqual(clone(bg.ruleShare.direct), []);
+
+  const res = await bg.probeAndFailover(1, "https://b111.net/", "b111.net", { reload: false });
+  assert.equal(res.ok, true);
+  assert.equal(bg.failover.hosts.has("b111.net"), true);
 });
