@@ -23,6 +23,7 @@ ZIP_FILE="$OUT_DIR/${NAME}-v${VERSION}.zip"
 FILES=(
   manifest.json
   background.js
+  share_credentials.js
   popup.html
   popup.js
   popup.css

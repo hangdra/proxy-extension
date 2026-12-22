@@ -221,6 +221,7 @@ export async function loadBackground({ config, local, fetchImpl } = {}) {
 
   const mock = createChromeMock(seeded);
   const context = vm.createContext({
+    importScripts: name => vm.runInContext(readFileSync(path.join(ROOT,name),"utf8"),context),
     chrome: mock.chrome,
     console,
     fetch: fetchImpl || (async () => { throw new Error("unexpected fetch"); }),
@@ -309,9 +310,9 @@ export function baseConfig(overrides = {}) {
 const OPTION_IDS = [
   "toast",
   "modeSelect", "autoEnabled",
-  "afScheme", "afHost", "afPort", "verifySuccessfulPages", "afTimeout", "afReloads", "afCooldown", "afSubdomains",
+  "backendEntry", "entryHint", "afScheme", "afHost", "afPort", "verifySuccessfulPages", "afTimeout", "afReloads", "afCooldown", "afSubdomains",
   "fastEnabled", "fastTimeout", "alwaysProxy",
-  "ruleShareUrl", "ruleShareStatus", "ruleSharePreview", "btnRuleShareSync",
+  "sharePassword", "ruleShareUrl", "ruleShareStatus", "ruleSharePreview", "btnRuleShareSync",
   "smartHostList", "btnClearHosts",
   "rules", "addRule", "bypassList", "authUser", "authPass",
   "save", "reset"
@@ -463,12 +464,14 @@ export function createOptionsChrome({ config, state, defaultConfig }) {
 export function loadOptions({ document, chrome }) {
   const context = vm.createContext({
     document,
+    URL,
     chrome,
     console,
     setTimeout,
     clearTimeout,
     confirm: () => true
   });
+  vm.runInContext(readFileSync(path.join(ROOT,"share_credentials.js"),"utf8"), context);
   const code = readFileSync(path.join(ROOT, "options.js"), "utf8");
   vm.runInContext(code, context, { filename: "options.js" });
   return context;

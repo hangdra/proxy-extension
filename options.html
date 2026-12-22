@@ -95,6 +95,15 @@
   <h2>VPN 代理</h2>
   <div class="card">
     <div class="row">
+      <label for="backendEntry">智能按需代理入口</label>
+      <select id="backendEntry">
+        <option value="1081">强制代理 · 1081（推荐）</option>
+        <option value="1080">后端智能分流 · 1080</option>
+        <option value="custom">自定义代理</option>
+      </select>
+    </div>
+    <div class="hint" id="entryHint"></div>
+    <div class="row">
       <label>类型</label>
       <select id="afScheme">
         <option value="http">HTTP</option>
@@ -105,7 +114,7 @@
       <label>主机</label>
       <input type="text" id="afHost" class="grow" placeholder="127.0.0.1" />
       <label>端口</label>
-      <input type="number" id="afPort" class="w90" placeholder="1081" /> <small>本机后端建议使用 1081 强制代理，1080 为智能分流。</small>
+      <input type="number" id="afPort" class="w90" placeholder="1081" />
     </div>
     <div class="row">
       <label><input type="checkbox" id="verifySuccessfulPages" />复核成功页面（可识别返回 200 的拦截页，会增加请求量）</label>
@@ -161,7 +170,11 @@
   <div class="card">
     <div class="row">
       <label>规则地址</label>
-      <input type="text" id="ruleShareUrl" class="grow" placeholder="http://localhost:8080/api/rule-share?password=..." />
+      <input type="text" id="ruleShareUrl" class="grow" placeholder="可直接粘贴控制台生成的完整共享链接" />
+    </div>
+    <div class="row">
+      <label for="sharePassword">共享密码</label>
+      <input id="sharePassword" type="password" autocomplete="off" class="grow" placeholder="粘贴共享链接时自动提取" />
       <button id="btnRuleShareSync">立即同步</button>
     </div>
     <div class="row">
@@ -214,6 +227,7 @@
 
   <div class="toast" id="toast"></div>
 
+  <script src="share_credentials.js"></script>
   <script src="options.js"></script>
 </body>
 </html>

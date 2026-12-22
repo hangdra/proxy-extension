@@ -1,7 +1,6 @@
-let currentConfig = null;
 let smartStatus = null;
-let activeTab = { url: "", tabId: null };
 let countdownTimer = null;
+let actionBusy = false;
 
 /* ---------- 工具 ---------- */
 async function send(msg) {
@@ -28,102 +27,45 @@ function formatRemain(ms) {
   return m > 0 ? `${m} 分 ${s % 60} 秒` : `${s} 秒`;
 }
 
-function isHttpUrl(url) {
-  return /^https?:/i.test(String(url || ""));
+let statusRequest = 0;
+async function refreshBackend() {
+  const id = ++statusRequest;
+  const data = await send({type:"backendStatus", tabId:smartStatus.tabId});
+  if (id !== statusRequest) return;
+  document.getElementById("backendStatus").textContent = data?.online
+    ? "在线 · 默认 " + (data.default_node || "未设置") : data?.message || "状态未知";
+  const r = data?.recent;
+  const source = {manual:"手动规则",auto:"自动规则",forced:"强制代理",default:"默认或绕过"};
+  document.getElementById("backendRoute").textContent = r
+    ? r.node + " · " + (source[r.source] || r.type) + " · " + r.age_seconds + " 秒前"
+    : data?.querying ? "该域名近 5 分钟无连接记录" : "—";
+  document.getElementById("backendSync").textContent = data?.fetchedAt ? new Date(data.fetchedAt).toLocaleString() : "—";
 }
 
-const MODE_LABELS = {
-  auto_fallback: "智能按需",
-  pac_script: "PAC 脚本",
-  fixed_servers: "固定服务器",
-  auto_detect: "自动检测",
-  system: "系统代理"
-};
+const toggle = document.getElementById("toggleEnabled");
+let refreshId = 0;
 
-/* ---------- 加载 ---------- */
-async function load() {
-  currentConfig = await send({ type: "getConfig" });
-  if (!currentConfig || currentConfig.error) {
-    document.getElementById("status").textContent = "无法读取配置";
-    return;
-  }
-  await refreshAll();
-}
-
-/* 一次性拉取：当前标签页 URL + 匹配结果 + 智能状态 */
 async function refreshAll() {
-  const res = await send({ type: "matchActiveTab" });
-
-  activeTab = { url: "", tabId: null };
-  if (res && !res.error) {
-    activeTab = { url: res.tabUrl || "", tabId: res.tabId == null ? null : res.tabId };
-    if (res.smart) smartStatus = res.smart;
-    renderMatch(res.tabUrl || "", res);
-  } else {
-    if (res && res.smart) smartStatus = res.smart;
-    renderMatch("", null, (res && res.error) || "无法获取当前标签页");
-  }
-
-  render();
-}
-
-/* ---------- 渲染 ---------- */
-function render() {
-  if (!currentConfig) return;
-
-  document.getElementById("toggleEnabled").checked = !!currentConfig.enabled;
-  document.getElementById("modeSelect").value = currentConfig.mode;
-
-  const isAuto = currentConfig.mode === "auto_fallback";
-  const enabledRules = (currentConfig.rules || []).filter(r => r.enabled);
-  const af = currentConfig.autoFallback || {};
-
-  // 状态栏：只给数量，不列站点
-  const status = document.getElementById("status");
-  if (!currentConfig.enabled) {
-    status.textContent = "未启用（系统默认网络）";
-    status.classList.remove("on");
-  } else if (isAuto) {
-    const sessionCount = ((smartStatus && smartStatus.hosts) || []).length;
-    const always = (af.alwaysProxy || []).length;
-    status.textContent = `已启用 · 智能按需 · 本次会话临时代理 ${sessionCount} 个 · 始终代理 ${always} 个域名`;
-    status.classList.add("on");
-  } else {
-    status.textContent = `已启用 · ${MODE_LABELS[currentConfig.mode] || currentConfig.mode} · ${enabledRules.length} 条规则`;
-    status.classList.add("on");
-  }
-
-  // 智能面板 / 规则面板显示切换
-  document.getElementById("smartPanel").style.display = isAuto ? "" : "none";
-  document.getElementById("rulesPanel").style.display = isAuto ? "none" : "";
-
+  const id = ++refreshId;
+  const status = await send({type: "getSmartStatus"});
+  if (id !== refreshId) return;
+  smartStatus = status && !status.error ? status : null;
+  toggle.disabled = !smartStatus;
+  toggle.checked = !!(smartStatus?.enabled && smartStatus.mode === "auto_fallback" && smartStatus.featureEnabled);
   renderSmart();
-  renderRules(enabledRules);
-}
-
-function renderRules(enabledRules) {
-  const list = document.getElementById("ruleList");
-  list.innerHTML = "";
-  if (enabledRules.length === 0) {
-    list.innerHTML = `<div style="font-size:12px;color:#999">没有启用的规则</div>`;
-    return;
+  if (toggle.checked) {
+    refreshBackend();
+  } else {
+    ++statusRequest;
+    for (const key of ["backendStatus", "backendRoute", "backendSync"]) {
+      document.getElementById(key).textContent = "—";
+    }
   }
-  enabledRules.forEach((rule, i) => {
-    const el = document.createElement("div");
-    el.className = "rule-item";
-    el.innerHTML = `
-      <div>
-        <div class="name">${i + 1}. ${escapeHtml(rule.name)}</div>
-        <div class="pattern">${escapeHtml(rule.pattern)}</div>
-      </div>
-      <div class="proxy">${rule.proxy.scheme}://${rule.proxy.host}:${rule.proxy.port}</div>
-    `;
-    list.appendChild(el);
-  });
 }
 
 function renderSmart() {
   const s = smartStatus;
+  const badge = document.getElementById("siteStatus");
   const stateEl = document.getElementById("smartState");
   const hostEl = document.getElementById("smartHost");
   const proxyEl = document.getElementById("smartProxy");
@@ -132,15 +74,22 @@ function renderSmart() {
   const btnDisable = document.getElementById("btnSmartDisable");
   const btnTest = document.getElementById("btnSmartTest");
 
+  clearTimeout(countdownTimer);
   if (!s) {
+    btnEnable.disabled = btnDisable.disabled = btnTest.disabled = true;
+    hostEl.textContent = "—";
+    badge.textContent = "状态未知";
+    badge.className = "site-status fail";
+    alwaysRow.style.display = "none";
     stateEl.textContent = "无法获取状态";
     stateEl.className = "smart-state";
     return;
   }
 
   hostEl.textContent = s.host || "—";
-  proxyEl.textContent = proxyText(s.proxy);
-  alwaysRow.style.display = (s.alwaysProxied || s.sharedProxied) ? "" : "none";
+  const entry = {1081:"强制代理",1080:"后端分流"}[s.proxy?.port];
+  proxyEl.textContent = proxyText(s.proxy) + (entry ? " · " + entry : "");
+  alwaysRow.style.display = s.state === "proxied" && (s.alwaysProxied || s.sharedProxied) ? "" : "none";
   const sourceEl = document.getElementById("smartSource");
   if (sourceEl) {
     sourceEl.textContent = (!s.alwaysProxied && s.sharedProxied)
@@ -148,25 +97,28 @@ function renderSmart() {
       : "「始终走代理」域名列表";
   }
 
-  const info = {
-    off: ["总开关已关闭", ""],
-    manual: ["当前是手动规则模式，不使用智能按需", "muted"],
-    "feature-off": ["智能按需代理已关闭（高级配置中可开启）", "muted"],
-    "no-proxy": ["没有配置 VPN 代理，请先在高级配置里填写", "fail"],
-    unsupported: ["当前页面不是 HTTP(S) 页面，无法使用站点代理", "muted"],
-    bypass: ["该站点在绕过列表中，始终直连", "muted"],
-    probing: ["正在通过 VPN 探测该站点…", "probing"],
-    proxied: ["该站点直连经复核不可用，本次会话临时走 VPN 代理", "ok"],
-    failed: ["VPN 探测未通过，暂时回退直连", "fail"],
-    direct: ["默认直连；直连不可用时会自动复核并尝试 VPN", "muted"]
-  }[s.state] || [s.state, ""];
-
-  let text = info[0];
-  if (s.state === "proxied" && s.alwaysProxied) {
-    text = "该域名在「始终走代理」列表中，直接走 VPN";
-  } else if (s.state === "proxied" && s.sharedProxied) {
-    text = "该站点由「引用分流规则」设为走 VPN";
-  }
+  const proxyState = s.alwaysProxied
+    ? ["始终代理", "该域名在始终代理列表中，首次访问即走 VPN。", "ok"]
+    : s.sharedProxied
+      ? ["规则代理", "已命中后端共享的代理规则。", "ok"]
+      : ["临时代理", "当前站点暂时通过 VPN 访问，可手动取消。", "ok"];
+  const [label, description, style] = {
+    off: ["已关闭", "智能按需代理已关闭。", "muted"],
+    manual: ["其他模式", "打开开关可切换到智能按需。", "muted"],
+    "feature-off": ["已关闭", "智能按需代理已关闭。", "muted"],
+    "no-proxy": ["未配置代理", "请先在扩展选项中填写有效的代理地址。", "fail"],
+    unsupported: ["不支持此页", "请打开 HTTP 或 HTTPS 网站后再使用站点操作。", "muted"],
+    bypass: s.policyDirect
+      ? ["规则直连", "后端规则指定直连，不尝试 VPN。", "muted"]
+      : ["绕过代理", "该站点在绕过列表中，始终直连。", "muted"],
+    probing: ["正在探测", "正在检查该站点的访问情况，请稍候。", "probing"],
+    proxied: proxyState,
+    failed: ["直连冷却", "VPN 探测未通过，暂时回退直连", "fail"],
+    direct: ["默认直连", "直连失败时会自动尝试 VPN。", "muted"]
+  }[s.state] || ["状态未知", "暂时无法判断站点状态。", "muted"];
+  badge.textContent = label;
+  badge.className = "site-status " + style;
+  let text = description;
   if (s.state === "failed" && s.cooldownUntil > Date.now()) {
     text += `（${formatRemain(s.cooldownUntil - Date.now())} 后可自动重试）`;
   }
@@ -176,105 +128,27 @@ function renderSmart() {
     text += `：${s.message}`;
   }
 
-  let tone = info[1];
+  let tone = style;
   if (freshMessage && !tone) tone = "fail";     // 例如代理连不上“始终代理”域名
   if (freshMessage && s.state === "proxied") tone = "fail";
 
   stateEl.textContent = text;
   stateEl.className = "smart-state " + tone;
 
-  const featureUsable = s.enabled && s.mode === "auto_fallback" && s.featureEnabled && s.proxy && s.proxy.host;
-  const hasHost = !!s.host;
-  const isErrorPage = /^chrome-error:/.test(s.url || "");
-
-  btnEnable.disabled = !featureUsable || !hasHost || s.probing || s.proxied || isErrorPage;
-  // “始终代理”的域名和引用规则来自静态配置，不能从 popup 取消
-  btnDisable.disabled = !hasHost || !s.proxied || s.alwaysProxied || s.sharedProxied;
-  btnTest.disabled = !featureUsable || !hasHost || s.probing;
-
-  btnEnable.textContent = s.proxied ? "已启用 VPN" : "立即尝试 VPN";
-
-  clearTimeout(countdownTimer);
+  btnEnable.disabled = actionBusy || !s.canEnable;
+  btnDisable.disabled = actionBusy || !s.canDisable;
+  btnTest.disabled = actionBusy || !s.canTest;
+  btnEnable.textContent = s.state === "proxied" ? "已启用 VPN" : "立即尝试 VPN";
+  btnDisable.title = s.canDisable ? "" : "只能取消临时接管的站点";
+  if (s.state === "probing") {
+    countdownTimer = setTimeout(refreshAll, 1000);
+  }
   if (s.state === "failed" && s.cooldownUntil > Date.now()) {
     countdownTimer = setTimeout(() => {
-      refreshAll();
+      if (s.cooldownUntil > Date.now()) renderSmart();
+      else refreshAll();
     }, 1000);
   }
-}
-
-/* ---------- 匹配结果（自动使用当前标签页 URL） ---------- */
-function renderMatch(url, res, errorText) {
-  document.getElementById("tabUrl").textContent = url || "—";
-  document.getElementById("connUrl").textContent = url || "—";
-
-  const el = document.getElementById("matchResult");
-  const btnTest = document.getElementById("btnTest");
-  const testable = isHttpUrl(url);
-  btnTest.disabled = !testable;
-  if (!testable) {
-    el.className = "match-result";
-    el.textContent = "当前页面不是 HTTP(S) 页面，无法测试";
-    return;
-  }
-
-  if (!res) {
-    el.className = "match-result";
-    el.textContent = errorText || "无法匹配";
-    return;
-  }
-
-  if (res.matched) {
-    el.className = "match-result hit";
-    el.innerHTML = `✅ ${escapeHtml(res.reason)}<br>代理：<b>${escapeHtml(res.action)}</b>`;
-  } else {
-    el.className = "match-result direct";
-    el.innerHTML = `➡️ ${escapeHtml(res.reason)}<br>动作：<b>${escapeHtml(res.action)}</b>`;
-  }
-}
-
-/* ---------- 连接测试（目标为当前页面 URL） ---------- */
-async function connTest() {
-  const url = activeTab.url;
-  const el = document.getElementById("connResult");
-  const btn = document.getElementById("btnTest");
-
-  if (!isHttpUrl(url)) {
-    el.className = "conn-result fail";
-    el.textContent = "当前页面不是 HTTP(S) 页面，无法测试";
-    return;
-  }
-
-  btn.disabled = true;
-  el.className = "conn-result";
-  el.textContent = "测试中…";
-
-  const [res, match] = await Promise.all([
-    send({ type: "connTest", url }),
-    send({ type: "matchUrl", url })
-  ]);
-
-  const route = match && match.matched
-    ? `规则「${escapeHtml(match.matched.name)}」→ <b>${escapeHtml(match.action)}</b>`
-    : escapeHtml((match && match.reason) || "");
-
-  if (res && res.ok) {
-    el.className = "conn-result ok";
-    el.innerHTML = `
-      <div>✅ <b>成功</b> · 耗时 ${res.cost} ms</div>
-      <div>状态：HTTP ${res.status} · 响应长度 ${res.length} 字节</div>
-      <div>匹配：${route}</div>
-      <div class="preview">${escapeHtml(res.preview)}</div>
-    `;
-  } else {
-    el.className = "conn-result fail";
-    el.innerHTML = `
-      <div>❌ <b>失败</b> · 耗时 ${(res && res.cost) || 0} ms</div>
-      <div>错误：${escapeHtml((res && res.error) || "未知错误")}</div>
-      <div>匹配：${route}</div>
-    `;
-  }
-
-  btn.disabled = false;
 }
 
 /* ---------- 智能操作 ---------- */
@@ -327,47 +201,74 @@ async function smartTest() {
     smartStatus = res.status;
     renderSmart();
   }
-  btn.disabled = false;
 }
 
-/* ---------- 事件绑定 ---------- */
-document.getElementById("toggleEnabled").addEventListener("change", async (e) => {
-  if (!currentConfig) return;
-  currentConfig.enabled = e.target.checked;
-  await chrome.storage.local.set({ config: currentConfig });
-  await send({ type: "applyProxy" });
-  await refreshAll();
+toggle.addEventListener("change", async () => {
+  toggle.disabled = true;
+  const enabled = toggle.checked;
+  try {
+    const config = await send({type: "getConfig"});
+    if (!config || config.error) throw new Error("无法读取配置");
+    config.enabled = enabled;
+    if (enabled) {
+      config.mode = "auto_fallback";
+      config.autoFallback.enabled = true;
+    }
+    await chrome.storage.local.set({config});
+    const result = await send({type: "applyProxy"});
+    if (!result?.ok) throw new Error(result?.error || "应用代理失败");
+    await refreshAll();
+  } catch (error) {
+    await refreshAll();
+    document.getElementById("smartState").textContent = error.message;
+  }
 });
 
-document.getElementById("modeSelect").addEventListener("change", async (e) => {
-  if (!currentConfig) return;
-  currentConfig.mode = e.target.value;
-  await chrome.storage.local.set({ config: currentConfig });
-  await send({ type: "applyProxy" });
-  await refreshAll();
+for (const [id, action] of [
+  ["btnSmartEnable", enableSmartHere],
+  ["btnSmartDisable", disableSmartHere],
+  ["btnSmartTest", smartTest]
+]) {
+  document.getElementById(id).addEventListener("click", async () => {
+    if (actionBusy) return;
+    actionBusy = true;
+    renderSmart();
+    try {
+      await action();
+    } finally {
+      actionBusy = false;
+      renderSmart();
+    }
+  });
+}
+
+chrome.tabs.onUpdated.addListener((tabId, change) => {
+  if (tabId === smartStatus?.tabId && (change.url || change.status)) refreshAll();
+});
+chrome.tabs.onActivated.addListener(() => refreshAll());
+
+document.getElementById("btnBackend").addEventListener("click", async () => {
+  const config = await send({type: "getConfig"});
+  try {
+    if (!config || config.error) throw new Error();
+    const endpoint = new URL(config.ruleShare?.url || "http://127.0.0.1:8080/");
+    if (!["http:", "https:"].includes(endpoint.protocol)) throw new Error();
+    // 仅保留控制台地址和反向代理前缀，不携带用户信息、查询参数或共享密码。
+    const path = endpoint.pathname.replace(/[/]api[/]rule-share[/]?$/, "/");
+    const prefix = path === endpoint.pathname ? "/" : path;
+    await chrome.tabs.create({url: endpoint.origin + prefix + "#settings"});
+  } catch {
+    document.getElementById("smartState").textContent = "无法打开后端设置，请检查扩展设置中的规则地址。";
+  }
 });
 
-// 匹配测试：刷新当前标签页的匹配结果
-document.getElementById("btnMatch").addEventListener("click", () => {
-  refreshAll();
-});
-
-// 连接测试：自动使用当前标签页 URL
-document.getElementById("btnTest").addEventListener("click", connTest);
-
-document.getElementById("btnSmartEnable").addEventListener("click", enableSmartHere);
-document.getElementById("btnSmartDisable").addEventListener("click", disableSmartHere);
-document.getElementById("btnSmartTest").addEventListener("click", smartTest);
-
-document.getElementById("btnOptions").addEventListener("click", () => {
-  chrome.runtime.openOptionsPage();
-});
+document.getElementById("btnOptions").addEventListener("click", () => chrome.runtime.openOptionsPage());
 
 /* 后台状态变化时自动刷新 */
 chrome.runtime.onMessage.addListener((msg) => {
-  if (msg && msg.type === "smartStateChanged") {
+  if (msg && ["smartStateChanged", "ruleShareChanged"].includes(msg.type)) {
     refreshAll();
   }
 });
 
-load();
+refreshAll();

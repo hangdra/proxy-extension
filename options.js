@@ -32,6 +32,10 @@ function formatDateTime(ts) {
 /* ---------- 加载 ---------- */
 async function load() {
   config = await send({ type: "getConfig" });
+  if (config?.ruleShare && chrome.storage.local.get) {
+    const {shareCredential} = await chrome.storage.local.get("shareCredential");
+    if (shareCredential?.url === config.ruleShare.url) config.ruleShare.token = shareCredential.token;
+  }
   if (!config || config.error) {
     showToast("读取配置失败");
     return;
@@ -51,6 +55,7 @@ function render() {
   document.getElementById("afScheme").value = (af.proxy && af.proxy.scheme) || "http";
   document.getElementById("afHost").value = (af.proxy && af.proxy.host) || "";
   document.getElementById("afPort").value = (af.proxy && af.proxy.port) || "";
+  renderEntry();
   document.getElementById("afTimeout").value = af.timeoutMs || 8000;
   document.getElementById("afReloads").value = af.maxAutoReloads ?? 2;
   document.getElementById("afCooldown").value = Math.round((af.cooldownMs || 300000) / 1000);
@@ -61,7 +66,9 @@ function render() {
   document.getElementById("fastEnabled").checked = fs.enabled !== false;
   document.getElementById("fastTimeout").value = fs.directTimeoutMs || 1200;
 
-  document.getElementById("ruleShareUrl").value = (config.ruleShare && config.ruleShare.url) || "";
+  const link = splitShareLink(config.ruleShare?.url);
+  document.getElementById("ruleShareUrl").value = link.url;
+  document.getElementById("sharePassword").value = link.token || config.ruleShare?.token || "";
   renderRuleShare();
 
   renderRules();
@@ -229,7 +236,10 @@ async function doRuleShareSync() {
   if (!config) return;
   const input = document.getElementById("ruleShareUrl");
   const btn = document.getElementById("btnRuleShareSync");
-  const url = input.value.trim();
+  const link = splitShareLink(input.value);
+  const url = link.url;
+  input.value = url;
+  const token = link.token || document.getElementById("sharePassword").value;
 
   config.ruleShare = config.ruleShare || {};
   config.ruleShare.url = url;
@@ -238,7 +248,7 @@ async function doRuleShareSync() {
   btn.textContent = "同步中…";
   showToast("正在同步分流规则…");
 
-  const res = await send({ type: "syncRuleShare", url, persist: true });
+  const res = await send({ type: "syncRuleShare", url, token, persist: true });
   if (res && res.state) ruleShareState = res.state;
   else await loadRuleShareState();
 
@@ -291,10 +301,35 @@ document.getElementById("autoEnabled").addEventListener("change", (e) => {
   config.autoFallback.enabled = e.target.checked;
 });
 
+function renderEntry(selected) {
+  const proxy = config.autoFallback?.proxy || {};
+  const preset = [1080,1081].includes(Number(proxy.port)) && ["http","socks5"].includes(proxy.scheme);
+  const entry = selected || (preset ? String(proxy.port) : "custom");
+  document.getElementById("backendEntry").value = entry;
+  document.getElementById("entryHint").textContent = {
+    "1081":"普通网页先直连。始终代理、共享代理规则、失败后的探测和临时接管使用 1081。保留手动直连、绕过和固定节点。请先在后端设置默认代理。",
+    "1080":"扩展交给 1080 的请求由后端再次分流，可能仍然直连。",
+    custom:"按下方协议、主机和端口连接。实际出口由该代理决定。"
+  }[entry];
+}
+
+document.getElementById("backendEntry").addEventListener("change", e => {
+  const entry = e.target.value;
+  if (entry !== "custom") {
+    const proxy = config.autoFallback.proxy;
+    proxy.port = Number(entry);
+    if (proxy.scheme !== "socks5") proxy.scheme = "http";
+    document.getElementById("afPort").value = entry;
+    document.getElementById("afScheme").value = proxy.scheme;
+  }
+  renderEntry(entry);
+});
+
 document.getElementById("afScheme").addEventListener("change", (e) => {
   config.autoFallback = config.autoFallback || {};
   config.autoFallback.proxy = config.autoFallback.proxy || {};
   config.autoFallback.proxy.scheme = e.target.value;
+  renderEntry();
 });
 
 document.getElementById("afHost").addEventListener("input", (e) => {
@@ -312,6 +347,7 @@ document.getElementById("afPort").addEventListener("input", (e) => {
   config.autoFallback = config.autoFallback || {};
   config.autoFallback.proxy = config.autoFallback.proxy || {};
   config.autoFallback.proxy.port = Number(e.target.value);
+  renderEntry();
 });
 
 document.getElementById("afTimeout").addEventListener("input", (e) => {
@@ -344,7 +380,10 @@ document.getElementById("alwaysProxy").addEventListener("input", (e) => {
 
 document.getElementById("ruleShareUrl").addEventListener("input", (e) => {
   config.ruleShare = config.ruleShare || {};
-  config.ruleShare.url = e.target.value.trim();
+  const link = splitShareLink(e.target.value);
+  if (link.token || link.url !== config.ruleShare.url) document.getElementById("sharePassword").value = link.token;
+  if (link.token) e.target.value = link.url;
+  config.ruleShare = {url:link.url};
 });
 
 document.getElementById("btnRuleShareSync").addEventListener("click", doRuleShareSync);
@@ -402,7 +441,10 @@ document.getElementById("btnClearHosts").addEventListener("click", async () => {
 });
 
 document.getElementById("save").addEventListener("click", async () => {
-  await chrome.storage.local.set({ config });
+  const {url} = splitShareLink(document.getElementById("ruleShareUrl").value);
+  const token = document.getElementById("sharePassword").value;
+  config.ruleShare = {url};
+  await chrome.storage.local.set({config, shareCredential:url && token ? {url,token} : null});
   await send({ type: "applyProxy" });
   showToast("已保存并应用");
 });
@@ -412,7 +454,7 @@ document.getElementById("reset").addEventListener("click", async () => {
   const def = await send({ type: "getDefaultConfig" });
   if (!def || def.error) { showToast("获取默认配置失败"); return; }
   config = def;
-  await chrome.storage.local.set({ config });
+  await chrome.storage.local.set({ config, shareCredential:null });
   await send({ type: "applyProxy" });
 
   // 默认配置没有规则地址：顺手清掉已同步的规则和定时任务

@@ -1,3 +1,4 @@
+importScripts("share_credentials.js");
 /* ============================================================
  * Proxy Configurator — background service worker
  *
@@ -659,7 +660,7 @@ function appendSharedPacFunctions(lines) {
 }
 
 function normalizeRuleShareUrl(value) {
-  return String(value == null ? "" : value).trim();
+  return splitShareLink(value).url;
 }
 
 /* ---------- 同步状态持久化 ---------- */
@@ -667,6 +668,11 @@ const ruleShareReady = (async () => {
   try {
     const { [RULE_SHARE_STORAGE_KEY]: saved } = await chrome.storage.local.get(RULE_SHARE_STORAGE_KEY);
     if (!saved) return;
+    if (saved.url !== normalizeRuleShareUrl(saved.url) || saved.lastAttemptUrl !== normalizeRuleShareUrl(saved.lastAttemptUrl)) {
+      saved.url = normalizeRuleShareUrl(saved.url);
+      saved.lastAttemptUrl = normalizeRuleShareUrl(saved.lastAttemptUrl);
+      await chrome.storage.local.set({[RULE_SHARE_STORAGE_KEY]: saved});
+    }
     if (normalizeRuleShareUrl(saved.url) !== (await getConfig()).ruleShare.url) return;
     ruleShare.etag = saved.etag || "";
     ruleShare.url = normalizeRuleShareUrl(saved.url);
@@ -773,7 +779,31 @@ async function clearRuleShareRules() {
   return hadRules;
 }
 
-async function fetchRuleSharePayload(url) {
+async function savedToken(url) {
+  const {shareCredential} = await chrome.storage.local.get("shareCredential");
+  return shareCredential?.url === url ? shareCredential.token : "";
+}
+
+async function backendStatus(tabId) {
+  await configReady;
+  const {ruleShare: share} = await getConfig();
+  if (!share.url) return {message:"未配置规则共享"};
+  const endpoint = new URL(share.url);
+  if (endpoint.pathname !== "/api/rule-share") return {message:"该地址不支持状态查询"};
+  const smart = await getSmartStatus(tabId);
+  const headers = shareHeaders(await savedToken(share.url));
+  if (smart.state === "proxied" && smart.host) headers["X-Route-Host"] = smart.host;
+  endpoint.pathname = "/api/client/status";
+  try {
+    const res = await fetch(endpoint.href, {headers, signal:AbortSignal.timeout(3000),
+      credentials:"omit", cache:"no-store", redirect:"error"});
+    if (!res.ok) return {message:res.status === 404 ? "后端版本不支持状态查询" : "状态请求失败 HTTP " + res.status};
+    const result = await res.json();
+    return {...result, fetchedAt:ruleShare.fetchedAt, querying:!!headers["X-Route-Host"]};
+  } catch { return {message:"无法连接后端"}; }
+}
+
+async function fetchRuleSharePayload(url, token) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), RULE_SHARE_TIMEOUT_MS);
   try {
@@ -781,11 +811,7 @@ async function fetchRuleSharePayload(url) {
     const headers = { "Accept": "application/json" };
     const endpoint = new URL(url);
     headers["X-Rule-Version"] = "2";
-    const token = endpoint.searchParams.get("password");
-    if (token && endpoint.pathname === "/api/rule-share" && /^[!-~]+$/.test(token)) {
-      headers["X-Share-Token"] = token;
-      endpoint.searchParams.delete("password");
-    }
+    Object.assign(headers, shareHeaders(token));
     if (url === ruleShare.url && ruleShare.etag) headers["If-None-Match"] = ruleShare.etag;
     const reportedHosts = [...failover.hosts]
       .filter(h => !acknowledged.has(h) && (!ruleShare.url || ruleShare.url === url)).sort()
@@ -880,16 +906,13 @@ async function doSyncRuleShare(opts = {}) {
 
   let config = await getConfig();
   const configuredUrl = normalizeRuleShareUrl(config.ruleShare && config.ruleShare.url);
-  const url = normalizeRuleShareUrl(opts.url !== undefined ? opts.url : configuredUrl);
-
-  // 手动同步时把输入框里的地址一并保存，避免“同步成功但地址没生效”
-  if (opts.persistUrl && configuredUrl !== url) {
-    config.ruleShare = { ...(config.ruleShare || {}), url };
-    try {
-      await chrome.storage.local.set({ config });
-    } catch (e) {
-      console.warn("[RuleShare] 保存规则地址失败:", e);
-    }
+  const link = splitShareLink(opts.url !== undefined ? opts.url : configuredUrl);
+  const url = link.url;
+  const original = await savedToken(url);
+  const token = url ? (opts.token ?? (link.token || original)) : "";
+  if (opts.persistUrl && (configuredUrl !== url || token !== original || !url)) {
+    config.ruleShare = {url};
+    await chrome.storage.local.set({config, shareCredential: token ? {url,token} : null});
   }
 
   if (!url) {
@@ -924,7 +947,10 @@ async function doSyncRuleShare(opts = {}) {
 
   let counts;
   try {
-    const { payload, etag, unchanged } = await fetchRuleSharePayload(url);
+    const { payload, etag, unchanged } = await fetchRuleSharePayload(url, token);
+    if ((await savedToken(url)) !== token && (opts.persistUrl || opts.url === undefined)) {
+      return {ok:false, skipped:true, reason:"credential-changed", error:"共享密码已变更"};
+    }
     if (unchanged && ruleShare.url === url && (await getConfig()).ruleShare.url === url) {
       ruleShare.fetchedAt = Date.now();
       await saveRuleShareState();
@@ -1180,6 +1206,12 @@ const configReady = (async () => {
     const { config } = await chrome.storage.local.get("config");
     if (!config) {
       await chrome.storage.local.set({ config: clone(DEFAULT_CONFIG) });
+    } else if (config.ruleShare?.url) {
+      const link = splitShareLink(config.ruleShare.url);
+      if (link.token) {
+        config.ruleShare = {url:link.url};
+        await chrome.storage.local.set({config, shareCredential:link});
+      }
     }
   } catch (e) {
     console.warn("[Proxy] 初始化默认配置失败:", e);
@@ -2459,25 +2491,19 @@ chrome.webRequest.onErrorOccurred.addListener(
 
 /* ---------- 状态查询 ---------- */
 async function getSmartStatus(tabId) {
-  await ruleShareReady;
+  await Promise.all([configReady, stateReady, ruleShareReady]);
   const config = await getConfig();
   const af = config.autoFallback || {};
-
+  let tab;
   if (tabId == null) {
-    const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
-    tabId = tab ? tab.id : undefined;
+    [tab] = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
+    tabId = tab?.id;
+  } else {
+    tab = await chrome.tabs.get(tabId).catch(() => null);
   }
 
-  let tab = null;
-  if (tabId != null) {
-    try {
-      tab = await chrome.tabs.get(tabId);
-    } catch {
-      tab = null;
-    }
-  }
-
-  const url = (tab && tab.url) || "";
+  // 导航尚未提交时，url 可能仍然指向新标签页或上一个站点。
+  const url = tab?.pendingUrl || tab?.url || "";
   const parsedUrl = safeUrl(url);
   // 只有 HTTP(S) 页面才谈得上代理
   const host = parsedUrl && (parsedUrl.protocol === "http:" || parsedUrl.protocol === "https:")
@@ -2488,7 +2514,7 @@ async function getSmartStatus(tabId) {
   const alwaysProxied = !!host && isAlwaysProxied(host, af.alwaysProxy);
   const sharedProxied = !!host && isSharedProxiedHost(host);
   const sessionProxied = !!host && isDirectFailoverHost(host, includeSub);
-  const proxied = alwaysProxied || sharedProxied || sessionProxied;
+  const proxied = !bypassed && (alwaysProxied || sharedProxied || sessionProxied);
   const probing = !!host && (failover.probing.has(host) || failover.verifying.has(host));
   const cooldownUntil = host ? (failover.cooldowns.get(host) || 0) : 0;
   const rawState = tabId != null ? failover.tabState.get(tabId) : null;
@@ -2500,7 +2526,7 @@ async function getSmartStatus(tabId) {
   else if (config.mode !== "auto_fallback") state = "manual";
   else if (af.enabled === false) state = "feature-off";
   else if (!isValidProxy(af.proxy)) state = "no-proxy";
-  else if (!host && url) state = "unsupported";
+  else if (!host) state = "unsupported";
   else if (bypassed) state = "bypass";
   else if (probing) state = "probing";
   else if (proxied) state = "proxied";
@@ -2511,6 +2537,10 @@ async function getSmartStatus(tabId) {
     url,
     host,
     state,
+    canEnable: state === "direct" || state === "failed",
+    canDisable: state === "proxied" && sessionProxied && !alwaysProxied && !sharedProxied,
+    canTest: ["direct", "failed", "proxied"].includes(state),
+    policyDirect: bypassed && policyAction(host) === "direct",
     proxied,
     alwaysProxied,          // 来自“始终代理”域名列表（不可从 popup 取消）
     sharedProxied,          // 来自引用的分流规则（分流部分，不可从 popup 取消）
@@ -2645,6 +2675,11 @@ chrome.runtime.onStartup.addListener(async () => {
 });
 
 chrome.storage.onChanged.addListener((changes, area) => {
+  if (area === "local" && changes.shareCredential && changes.shareCredential.newValue &&
+      changes.shareCredential.oldValue?.token !== changes.shareCredential.newValue.token &&
+      changes.shareCredential.oldValue?.url === changes.shareCredential.newValue.url) {
+    syncRuleShare({reason:"credential-change", force:true}).catch(console.warn);
+  }
   if (area === "local" && changes.config) {
     const {oldValue, newValue} = changes.config;
     if (oldValue?.ruleShare?.url && oldValue.ruleShare.url !== newValue?.ruleShare?.url) {
@@ -2748,7 +2783,12 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         return;
       }
 
+      if (type === "backendStatus") {
+        sendResponse(await backendStatus(msg.tabId));
+        return;
+      }
       if (type === "getConfig") {
+        await configReady;
         sendResponse(await getConfig());
         return;
       }
@@ -2766,6 +2806,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       if (type === "syncRuleShare") {
         const result = await syncRuleShare({
           url: msg.url,
+          token: msg.token,
           persistUrl: msg.persist !== false,
           force: true,
           reason: "manual"
@@ -2859,6 +2900,10 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           return;
         }
 
+        if (!(msg.enable ? status.canEnable : status.canDisable)) {
+          sendResponse({ok:false, error:"站点状态已变化，请重新确认", status});
+          return;
+        }
         if (msg.enable) {
           const result = await probeAndFailover(status.tabId, status.url, status.host, {
             reload: true,
@@ -2884,6 +2929,10 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 
         if (!status.host || !status.url) {
           sendResponse({ ok: false, error: "当前页面不是 HTTP(S) 页面，无法使用站点代理" });
+          return;
+        }
+        if (!status.canTest) {
+          sendResponse({ ok: false, error: "当前站点无法执行代理测试", status });
           return;
         }
         if (!isValidProxy(config.autoFallback && config.autoFallback.proxy)) {

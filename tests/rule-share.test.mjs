@@ -254,13 +254,13 @@ test("successful sync stores rules, persists state and keeps a one-minute alarm"
   assert.deepEqual(clone(result.counts), { direct: 0, proxy: 2 });
   assert.equal(calls >= 1, true);
 
-  assert.equal(bg.ruleShare.url, SHARE_URL);
+  assert.equal(bg.ruleShare.url, SHARE_URL.split("?")[0]);
   assert.ok(bg.ruleShare.fetchedAt > 0);
   assert.equal(bg.ruleShare.rules.direct.length, 0);
   assert.equal(bg.ruleShare.rules.proxy.length, 2);
 
   const saved = mock.local.ruleShareState;
-  assert.equal(saved.url, SHARE_URL);
+  assert.equal(saved.url, SHARE_URL.split("?")[0]);
   assert.equal(saved.rules.direct.length, 0);
   assert.equal(saved.rules.proxy.length, 2);
 
@@ -409,10 +409,10 @@ test("manual sync message saves the url and getRuleShareState reports counts", a
   const res = await mock.sendMessage({ type: "syncRuleShare", url: SHARE_URL, persist: true });
   assert.equal(res.ok, true);
   assert.deepEqual(clone(res.counts), { direct: 0, proxy: 2 });
-  assert.equal(mock.local.config.ruleShare.url, SHARE_URL);
+  assert.equal(mock.local.config.ruleShare.url, SHARE_URL.split("?")[0]);
 
   const state = await mock.sendMessage({ type: "getRuleShareState" });
-  assert.equal(state.url, SHARE_URL);
+  assert.equal(state.url, SHARE_URL.split("?")[0]);
   assert.equal(state.counts.direct, 0);
   assert.equal(state.counts.proxy, 2);
   assert.equal(state.preview.direct.length, 0);
@@ -422,7 +422,7 @@ test("manual sync message saves the url and getRuleShareState reports counts", a
   // 再次保存同一个地址不应触发额外的立即同步
   const again = await mock.sendMessage({ type: "syncRuleShare", url: SHARE_URL, persist: true });
   assert.equal(again.ok, true);
-  assert.equal(bg.ruleShare.url, SHARE_URL);
+  assert.equal(bg.ruleShare.url, SHARE_URL.split("?")[0]);
 });
 
 test("smart status and matching use shared proxy rules but ignore shared direct rules", async () => {
@@ -484,7 +484,7 @@ test("saving a new url starts the alarm, syncs immediately and the alarm syncs a
   await settle(80);
 
   assert.ok(mock.alarms.get("ruleShareSync"), "alarm created after saving url");
-  assert.equal(bg.ruleShare.url, SHARE_URL);
+  assert.equal(bg.ruleShare.url, SHARE_URL.split("?")[0]);
   assert.ok(calls >= 1);
 
   const before = calls;
@@ -531,7 +531,7 @@ test("failed sync keeps the old url/rules and reports the attempted url", async 
   const nextUrl = "http://localhost:9999/other-share";
   const res = await bg.syncRuleShare({ url: nextUrl, force: true });
   assert.equal(res.ok, false);
-  assert.equal(bg.ruleShare.url, SHARE_URL, "rules still come from the old url");
+  assert.equal(bg.ruleShare.url, SHARE_URL.split("?")[0], "rules still come from the old url");
   assert.equal(bg.ruleShare.lastAttemptUrl, nextUrl);
   assert.equal(bg.ruleShare.rules.proxy[0].value, "old.example");
   assert.match(bg.ruleShare.error, /请求失败/);
@@ -581,4 +581,28 @@ test("v2 uses header auth, ordered manual direct exceptions, POST and conditiona
   assert.equal(requests.at(-2)[1], "POST");
   assert.equal(requests.at(-1)[2]["X-Share-Token"], "test");
   assert.equal(requests.at(-1)[2]["X-Client-Proxy-Hosts"], undefined);
+});
+
+test("legacy URL is migrated and backend status uses a separate credential", async () => {
+  const config = baseConfig({ruleShare:{url:SHARE_URL}});
+  config.autoFallback.proxy.port = 1081;
+  config.autoFallback.alwaysProxy = ["always.example"];
+  const {bg,mock} = await loadBackground({config, fetchImpl:async (url,opts) => {
+    assert.equal(opts.headers["X-Share-Token"], "test");
+    assert.equal(url.includes("password"),false);
+    if (url.endsWith("/api/client/status")) return jsonResponse({online:true,recent:{node:opts.headers["X-Route-Host"]}});
+    return jsonResponse({proxy:[{type:"domain",value:"shared.example"}]});
+  }});
+  await bg.syncRuleShare({force:true});
+  assert.equal(mock.local.shareCredential.token,"test");
+  assert.equal(JSON.stringify(mock.local.config).includes("password=test"),false);
+  assert.equal(JSON.stringify(mock.local.ruleShareState).includes("password=test"),false);
+  const pac = bg.buildAutoPac(config,["temporary.example"]);
+  for (const host of ["always.example","shared.example","temporary.example"]) {
+    assert.equal(findProxy(pac,"https://"+host+"/"),"PROXY 127.0.0.1:1081");
+  }
+  assert.equal(findProxy(pac,"https://ordinary.example/"),"DIRECT");
+  mock.chrome.tabs.list = [{id:1,url:"https://always.example/private?x=1"}];
+  const status = await mock.sendMessage({type:"backendStatus",tabId:1});
+  assert.equal(status.recent.node,"always.example");
 });

@@ -44,7 +44,7 @@ test("options page renders the rule share url, status and preview", async () => 
   loadOptions({ document, chrome: mock.chrome });
   await settle(30);
 
-  assert.equal(elements.get("ruleShareUrl").value, SHARE_URL);
+  assert.equal(elements.get("ruleShareUrl").value, SHARE_URL.split("?")[0]);
 
   const status = elements.get("ruleShareStatus");
   assert.match(status.textContent, /代理规则 3 条/);
@@ -108,9 +108,9 @@ test("sync button sends the typed url and refreshes the status", async () => {
 
   const syncMsg = mock.sent.find(msg => msg.type === "syncRuleShare");
   assert.ok(syncMsg, "should send syncRuleShare");
-  assert.equal(syncMsg.url, SHARE_URL);
+  assert.equal(syncMsg.url, SHARE_URL.split("?")[0]);
   assert.equal(syncMsg.persist, true);
-  assert.equal(mock.storage.config.ruleShare.url, SHARE_URL);
+  assert.equal(mock.storage.config.ruleShare.url, SHARE_URL.split("?")[0]);
 
   const status = elements.get("ruleShareStatus");
   assert.match(status.textContent, /代理规则 2 条/);
@@ -163,4 +163,21 @@ test("reset clears the rule share address and state", async () => {
   assert.equal(mock.storage.config.ruleShare.url, "");
   assert.equal(elements.get("ruleShareUrl").value, "");
   assert.equal(elements.get("ruleSharePreview").children.length, 0);
+});
+
+test("selecting 1081 preserves the configured host and saves the new port", async () => {
+  const config = baseConfig();
+  config.autoFallback.proxy.host = "local.example";
+  const {document,elements} = createDom();
+  const mock = createOptionsChrome({config,state:fixedState()});
+  loadOptions({document,chrome:mock.chrome});
+  await settle(30);
+  const entry = elements.get("backendEntry");
+  assert.equal(entry.value, "custom");
+  entry.value = "1081";
+  entry.dispatch("change");
+  elements.get("save").dispatch("click");
+  await settle(30);
+  assert.equal(mock.storage.config.autoFallback.proxy.port,1081);
+  assert.equal(mock.storage.config.autoFallback.proxy.host,"local.example");
 });
