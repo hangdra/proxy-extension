@@ -68,7 +68,7 @@ test("offline (localhost internet check fails) never blames the site or starts a
   assert.equal(result.ok, false);
   assert.equal(result.reason, "offline");
   assert.equal(bg.failover.hosts.size, 0);
-  assert.deepEqual(urls, [BAIDU]);
+  assert.deepEqual(urls, [BAIDU, "https://www.qq.com/", "https://www.bing.com/"]);
 });
 
 test("a failed VPN probe leaves the site on direct and starts a cooldown", async () => {
@@ -175,4 +175,11 @@ test("HTTP response verification handles 403/404 and server errors through the s
   });
   assert.equal(result.route, "proxy");
   assert.equal(bg.failover.hosts.has("broken.example"), true);
+});
+
+test("ordinary 200 navigation does not replay the page by default", async () => {
+  const {bg, holder} = await loadRouted(baseConfig(), () => { throw Error("unexpected"); });
+  await bg.verifyDirectResponse({tabId:1, type:"main_frame", method:"GET",
+    statusCode:200, url:"https://good.example/"});
+  assert.equal(holder.log.length, 0);
 });

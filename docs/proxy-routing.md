@@ -5,6 +5,10 @@
 > 本文只描述**浏览器扩展**自己的判定；后端怎么学规则见那份文档。
 > 代码位置以函数名为准，行号随修改会变。
 
+## 升级说明
+
+新版后端与扩展使用 v2 协议。新安装智能模式默认连接 127.0.0.1:1081，已保存的端口保持不变。1080 仍会重新判断是否直连。后端明确指定的直连与绕过规则优先于扩展的自动接管，自动直连不下发。临时接管约 30 分钟后过期，每 5 分钟检查。默认跳过成功响应的复核，可在设置页开启。以下旧版行为仅适用于未升级客户端。
+
 ## 0. 先记住结论
 
 - **扩展不再自己学习分流规则**。没有失败计数、成功次数、稳定直连阈值、自动学出的
@@ -164,7 +168,7 @@ Chrome 对直连主文档 `onCompleted` 后（**不论状态码是 2xx、3xx、4
 > 与后端的一处差异：后端 `_https_fetch_signature` 比较响应头 `Location`，浏览器的
 > `fetch` 只能拿到跳转后的最终 `res.url`，所以扩展用“去掉 query/hash 的最终 URL”
 > 等价 `location` 签名。后端的 `_direct_tls_ok` 只在 403/404 时和代理对照；
-> 扩展把这个对照扩展到**每一条直连主文档响应**，所以 200 的拦截页/地区门户
+> 扩展开启成功页面复核后也会对照符合条件的成功响应，所以 200 的拦截页/地区门户
 > （“假直连成功”）也能识别。
 >
 > 复核是 `onCompleted` 之后的**异步**动作：页面先按直连完成；若结论是 `proxy`，
@@ -204,7 +208,7 @@ popup 的「测试 VPN」只做 `runProbeLocked`（临时走 VPN 实测，不改
 
 ### 5.1 在线检查 `checkInternet`
 
-- 只对 `https://www.baidu.com/` 发一次 `fetch`（GET、no-store），拿到
+- 依次对百度、QQ、Bing 发起 `fetch`（GET、no-store），拿到
   `200 <= status < 500` 就算在线；请求超时 1200ms。
 - `connectivity` 结果缓存：默认 30 秒；所有失败路径 / 复核前用 `maxAgeMs: 1000`，
   也就是说最多 1 秒内的结论直接复用；并发调用共用同一个 in-flight Promise。
@@ -263,17 +267,11 @@ popup 的「测试 VPN」只做 `runProbeLocked`（临时走 VPN 实测，不改
 “学到的站点”列表 / “失败学习 N 个”文案，旧的 `fastNav.learningEnabled` 标记也删掉了。
 不再向 `config` 写任何自动规则；后端共享的 `direct` 规则自始至终被忽略。
 
-### 6.3 上报给后端 & 后端学习
+### 6.3 上报给后端与后端学习
 
-- `fetchRuleSharePayload` 每次请求共享规则时带上
-  `X-Client-Proxy-Hosts: <failover.hosts 排序后前 100 个>`（没有就不带）。
-- 新增临时代理后 `scheduleRuleShareReport()` 在 800ms 内触发一次
-  `syncRuleShare({ reason: "direct-failure" })`（受同步去重约束）；之后每分钟的 alarm
-  同步也会继续上报，直到 host 被移除。
-- 后端收到后按它自己的规则处理（自动直连规则累加 `fail_count`、达到阈值降级为代理规则；
-  以及避免该域名在 900 秒内再被学成直连——详见后端 `auto-learning-rules.md` 第 7 节）。
-  扩展**不**自己增加代理规则；若后端把域名降级/学成 `proxy`，下一次共享同步会把
-  它作为 `proxy` 规则下发，扩展就按第 2.2 节一直走代理。
+- 每分钟携带 ETag 同步一次。304 沿用当前规则。v2 的 policy 按原顺序匹配，忽略旧版 direct 数组。
+- 自动接管后合并 800 毫秒内的事件，每批最多 100 个域名。新版使用 POST /api/client/events，旧后端兼容 GET 上报。成功确认后停止重复发送。手动试用 VPN 不作为失败报告。
+- 共享地址中的常规 ASCII 密码改通过 X-Share-Token 发送。地址本身仍是敏感配置。
 
 ## 7. 与后端规则的对照（参考了什么）
 
@@ -285,7 +283,7 @@ popup 的「测试 VPN」只做 `runProbeLocked`（临时走 VPN 实测，不改
 | 直连需连续 3 次可用且签名一致；代理最多 2 次 | `DIRECT_VERIFY_ATTEMPTS = 3`、`PROXY_VERIFY_ATTEMPTS = 2`、间隔 250ms、单次超时 4s |
 | 复核缓存 5 分钟，`PUT /api/config` 清空 | `DIRECT_VERIFY_TTL_MS = 300s` 内存缓存；`storage.onChanged` 配置变更清空 |
 | 自动直连规则 TLS 失败立即降级、TCP 失败 3 次降级 | 扩展不再维护自动直连规则；一次直连连接/TLS 错误/超时/签名不一致即 VPN 实测，成功就**本次会话**接管，并上报后端让它改规则 |
-| `X-Client-Proxy-Hosts` 上报直连失败域名 | 上报 `failover.hosts`（当前临时走代理的域名，最多 100 个） |
+| `X-Client-Proxy-Hosts` 上报直连失败域名 | 上报未确认的失败事件（每批最多 100 个） |
 | 共享接口只下发 `proxy`，`direct` 恒为空 | `sanitizeShareRules` 只接受 `proxy`，始终忽略 `direct` |
 | 自动规则上限、fail_count/success_count/stable、启动自检、手动自动检测 | 扩展端全部没有：不存计数、不做自检/自动检测、不生成规则；这些由后端负责 |
 

@@ -43,6 +43,7 @@ async function load() {
 
 function render() {
   const af = config.autoFallback || {};
+  document.getElementById("verifySuccessfulPages").checked = !!af.verifySuccessfulPages;
 
   document.getElementById("modeSelect").value = config.mode;
 
@@ -300,6 +301,11 @@ document.getElementById("afHost").addEventListener("input", (e) => {
   config.autoFallback = config.autoFallback || {};
   config.autoFallback.proxy = config.autoFallback.proxy || {};
   config.autoFallback.proxy.host = e.target.value.trim();
+});
+
+document.getElementById("verifySuccessfulPages").addEventListener("change", e => {
+  config.autoFallback = config.autoFallback || {};
+  config.autoFallback.verifySuccessfulPages = e.target.checked;
 });
 
 document.getElementById("afPort").addEventListener("input", (e) => {

@@ -22,7 +22,7 @@ const DEFAULT_CONFIG = {
   mode: "auto_fallback", // auto_fallback | pac_script | fixed_servers | auto_detect | system
   autoFallback: {
     enabled: true,
-    proxy: { scheme: "http", host: "127.0.0.1", port: 1080 },
+    proxy: { scheme: "http", host: "127.0.0.1", port: 1081 },
     timeoutMs: 8000,
     maxAutoReloads: 2,
     includeSubdomains: true,
@@ -160,6 +160,7 @@ function patternToRegex(pattern) {
 
 /* ---------- 判断某个 host 是否直连 ---------- */
 function isBypassed(host, bypassList) {
+  if (policyAction(host) === "direct") return true;
   for (const item of bypassList || []) {
     if (item === "<local>") {
       if (/^[^.:]+$/.test(host) || host === "localhost") return true;
@@ -487,6 +488,14 @@ function sanitizeShareRules(raw) {
     seen.add(id);
     out.proxy.push(rule);
   }
+  if (source.version === 2 && Array.isArray(source.policy)) {
+    out.version = 2;
+    out.policy = [];
+    for (const item of source.policy.slice(0, RULE_SHARE_MAX_PER_LIST)) {
+      const rule = item?.type === "final" ? { type: "final" } : normalizeShareRule(item);
+      if (rule) out.policy.push({...rule, direct: item.direct === true});
+    }
+  }
   out.proxy.sort(compareShareRules);
   return { rules: out, ignored };
 }
@@ -508,7 +517,8 @@ function compileShareRule(rule) {
 }
 
 function setCompiledShareRules() {
-  // 直连规则不再同步，也不参与任何匹配
+  ruleShare.policy = (ruleShare.rules.policy || []).map(r =>
+    [r.type === "final" ? null : compileShareRule(r), r.direct ? "direct" : "proxy"]);
   ruleShare.direct = [];
   ruleShare.proxy = ruleShare.rules.proxy.map(compileShareRule).filter(Boolean);
 }
@@ -543,12 +553,27 @@ function matchesSharedHost(host, list) {
   return false;
 }
 
+function policyAction(host) {
+  for (const [matcher, action] of ruleShare.policy || []) {
+    if (!matcher || matchesSharedHost(host, [matcher])) return action;
+  }
+  return "";
+}
+
 function isSharedProxiedHost(host) {
+  const action = policyAction(host);
+  if (action) return action === "proxy";
   return matchesSharedHost(host, ruleShare.proxy);
 }
 
 /* 生成 PAC 里使用的共享规则匹配函数（两个 PAC 共用） */
 function appendSharedPacFunctions(lines) {
+  lines.push("var policy = " + JSON.stringify(ruleShare.policy || []) + ";");
+  lines.push("function policyAction(host) {");
+  lines.push("  for (var i=0; i<policy.length; i++) {");
+  lines.push("    if (!policy[i][0] || matchesShared(host,[policy[i][0]])) return policy[i][1];");
+  lines.push("  } return '';");
+  lines.push("}");
   lines.push('function ipToInt(host) {');
   lines.push('  var parts = String(host || "").split(".");');
   lines.push('  if (parts.length !== 4) return -1;');
@@ -642,6 +667,8 @@ const ruleShareReady = (async () => {
   try {
     const { [RULE_SHARE_STORAGE_KEY]: saved } = await chrome.storage.local.get(RULE_SHARE_STORAGE_KEY);
     if (!saved) return;
+    if (normalizeRuleShareUrl(saved.url) !== (await getConfig()).ruleShare.url) return;
+    ruleShare.etag = saved.etag || "";
     ruleShare.url = normalizeRuleShareUrl(saved.url);
     ruleShare.lastAttemptUrl = normalizeRuleShareUrl(saved.lastAttemptUrl);
     ruleShare.fetchedAt = Number(saved.fetchedAt) || 0;
@@ -660,6 +687,7 @@ async function saveRuleShareState() {
   try {
     await chrome.storage.local.set({
       [RULE_SHARE_STORAGE_KEY]: {
+        etag: ruleShare.etag,
         url: ruleShare.url,
         lastAttemptUrl: ruleShare.lastAttemptUrl,
         fetchedAt: ruleShare.fetchedAt,
@@ -717,9 +745,10 @@ function notifyRuleShareChanged() {
 }
 
 async function clearRuleShareRules() {
-  const hadRules = ruleShare.rules.direct.length > 0 || ruleShare.rules.proxy.length > 0;
+  const hadRules = !!(ruleShare.rules.direct.length || ruleShare.rules.proxy.length || ruleShare.policy?.length);
   const dirty = hadRules || ruleShare.url || ruleShare.lastAttemptUrl || ruleShare.fetchedAt || ruleShare.error;
 
+  ruleShare.etag = "";
   ruleShare.url = "";
   ruleShare.lastAttemptUrl = "";
   ruleShare.fetchedAt = 0;
@@ -750,13 +779,40 @@ async function fetchRuleSharePayload(url) {
   try {
     let res;
     const headers = { "Accept": "application/json" };
-    const reportedHosts = [...failover.hosts].sort()
+    const endpoint = new URL(url);
+    headers["X-Rule-Version"] = "2";
+    const token = endpoint.searchParams.get("password");
+    if (token && endpoint.pathname === "/api/rule-share" && /^[!-~]+$/.test(token)) {
+      headers["X-Share-Token"] = token;
+      endpoint.searchParams.delete("password");
+    }
+    if (url === ruleShare.url && ruleShare.etag) headers["If-None-Match"] = ruleShare.etag;
+    const reportedHosts = [...failover.hosts]
+      .filter(h => !acknowledged.has(h) && (!ruleShare.url || ruleShare.url === url)).sort()
       .slice(0, RULE_SHARE_MAX_REPORTED_HOSTS);
     if (reportedHosts.length > 0) {
+      headers["X-Client-Event-Ids"] = reportedHosts.map(h => {
+        if (!eventIds.has(h)) eventIds.set(h, Date.now().toString(36) + Math.random().toString(36).slice(2));
+        return eventIds.get(h);
+      }).join(",");
+      schedulePersist();
       headers["X-Client-Proxy-Hosts"] = reportedHosts.join(",");
     }
+    if (reportedHosts.length && ruleShare.rules.version === 2 && url === ruleShare.url &&
+        endpoint.pathname === "/api/rule-share") {
+      const events = new URL(endpoint.href);
+      events.pathname = "/api/client/events";
+      const response = await fetch(events.href, {method: "POST", credentials: "omit",
+        redirect: "error", headers, signal: controller.signal});
+      if (!response.ok || !(await response.json()).ok) throw new Error("事件上报失败");
+      for (const host of reportedHosts) acknowledged.add(host);
+      schedulePersist();
+      delete headers["X-Client-Proxy-Hosts"];
+      delete headers["X-Client-Event-Ids"];
+    }
     try {
-      res = await fetch(url, {
+      res = await fetch(token ? endpoint.href : url, {
+        redirect: "error",
         method: "GET",
         cache: "no-store",
         credentials: "omit",
@@ -767,6 +823,13 @@ async function fetchRuleSharePayload(url) {
       if (e && e.name === "AbortError") throw new Error("请求超时（10 秒）");
       throw new Error("请求失败：" + String((e && e.message) || e));
     }
+    const accept = (payload, etag) => {
+      validateSharePayload(payload);
+      for (const host of reportedHosts) if (failover.hosts.has(host)) acknowledged.add(host);
+      if (reportedHosts.length) schedulePersist();
+      return { payload, etag };
+    };
+    if (res.status === 304 && headers["If-None-Match"]) return {...accept(ruleShare.rules, ruleShare.etag), unchanged: true};
     if (!res.ok) throw new Error("接口返回 HTTP " + res.status);
 
     let text;
@@ -778,11 +841,13 @@ async function fetchRuleSharePayload(url) {
     }
     if (!text || !text.trim()) throw new Error("接口没有返回内容");
 
+    let parsed;
     try {
-      return JSON.parse(text);
+      parsed = JSON.parse(text);
     } catch {
       throw new Error("接口返回的不是合法 JSON");
     }
+    return accept(parsed, res.headers?.get?.("etag") || "");
   } finally {
     clearTimeout(timer);
   }
@@ -859,7 +924,12 @@ async function doSyncRuleShare(opts = {}) {
 
   let counts;
   try {
-    const payload = await fetchRuleSharePayload(url);
+    const { payload, etag, unchanged } = await fetchRuleSharePayload(url);
+    if (unchanged && ruleShare.url === url && (await getConfig()).ruleShare.url === url) {
+      ruleShare.fetchedAt = Date.now();
+      await saveRuleShareState();
+      return {ok: true, url, unchanged, counts: ruleShareCounts(), state: await getRuleShareState()};
+    }
     validateSharePayload(payload);
     const sanitized = sanitizeShareRules(payload);
     counts = {
@@ -869,17 +939,18 @@ async function doSyncRuleShare(opts = {}) {
 
     // 拉取期间地址被清空了：这次结果是过期的，直接丢弃
     const latestConfig = await getConfig();
-    if (url && !normalizeRuleShareUrl(latestConfig.ruleShare && latestConfig.ruleShare.url)) {
+    if (url !== normalizeRuleShareUrl(latestConfig.ruleShare && latestConfig.ruleShare.url)) {
       return {
         ok: false,
         skipped: true,
         reason: "url-cleared",
-        error: "规则地址已清空，已丢弃本次同步结果",
+        error: "规则地址已变更，已丢弃本次同步结果",
         counts: ruleShareCounts(),
         state: await getRuleShareState()
       };
     }
 
+    ruleShare.etag = etag;
     ruleShare.rules = sanitized.rules;
     ruleShare.ignored = sanitized.ignored;
     ruleShare.url = url;
@@ -955,10 +1026,11 @@ async function reconcileRuleShare() {
     return;
   }
 
+  if (ruleShare.url && ruleShare.url !== url) await clearRuleShareRules();
   await ensureRuleShareAlarm();
 
   const missingRules = ruleShare.url !== url;
-  const recentAttempt = ruleShare.lastAttemptAt &&
+  const recentAttempt = ruleShare.lastAttemptUrl === url && ruleShare.lastAttemptAt &&
     Date.now() - ruleShare.lastAttemptAt < 30 * 1000;
   if (missingRules && !recentAttempt) {
     await syncRuleShare({ url, reason: "bootstrap" }).catch(() => {});
@@ -1015,8 +1087,8 @@ const MAX_CONCURRENT_PROBES = 4;
 let connectivity = { at: 0, ok: false, known: false };
 let connectivityInflight = null;
 
-/* 直连断网验证：只用 baidu 判断本机是否还能上网，避免断网/网络切换时误学代理 */
-const CONNECTIVITY_URLS = ["https://www.baidu.com/"];
+/* 直连断网验证：按顺序检测多个站点，避免断网/网络切换时误学代理 */
+const CONNECTIVITY_URLS = ["https://www.baidu.com/", "https://www.qq.com/", "https://www.bing.com/"];
 const CONNECTIVITY_CACHE_MS = 30 * 1000;
 const CONNECTIVITY_FAILURE_CHECK_MAX_AGE_MS = 1000;
 
@@ -1048,7 +1120,7 @@ function checkInternet(opts = {}) {
       const controller = new AbortController();
       const timer = setTimeout(() => controller.abort(), 1200);
       try {
-        const res = await fetch(url, { method: "GET", cache: "no-store", signal: controller.signal });
+        const res = await fetch(url, { method: "GET", credentials: "omit", cache: "no-store", signal: controller.signal });
         try {
           if (res && res.body) await res.body.cancel();
         } catch {
@@ -1072,6 +1144,8 @@ function checkInternet(opts = {}) {
   return connectivityInflight;
 }
 
+const acknowledged = new Set();
+const eventIds = new Map();
 let lastAppliedSig = null;
 let persistTimer = null;
 let proxyLock = Promise.resolve();
@@ -1081,6 +1155,8 @@ const stateReady = (async () => {
   try {
     const { failoverState } = await sessionArea.get("failoverState");
     if (!failoverState) return;
+    for (const h of failoverState.acknowledged || []) acknowledged.add(h);
+    for (const [h,id] of failoverState.eventIds || []) eventIds.set(h,id);
     for (const h of failoverState.hosts || []) {
       if (h) failover.hosts.add(String(h).toLowerCase());
     }
@@ -1116,6 +1192,8 @@ function schedulePersist() {
     const now = Date.now();
     sessionArea.set({
       failoverState: {
+        acknowledged: [...acknowledged].filter(h => failover.hosts.has(h)),
+        eventIds: [...eventIds].filter(([h]) => failover.hosts.has(h)),
         hosts: [...failover.hosts],
         cooldowns: [...failover.cooldowns.entries()].filter(([, until]) => until > now),
         activatedAt: [...failover.activatedAt.entries()].filter(([h]) => failover.hosts.has(h))
@@ -1126,6 +1204,8 @@ function schedulePersist() {
 
 /* 清空“本次会话临时代理接管”的全部运行状态（浏览器启动/扩展安装/用户手动清除时） */
 function clearAllFailoverState() {
+  acknowledged.clear();
+  eventIds.clear();
   failover.hosts.clear();
   failover.probing.clear();
   failover.verifying.clear();
@@ -1219,13 +1299,14 @@ function buildRulePac(config) {
   lines.push('');
   lines.push('function FindProxyForURL(url, host) {');
   lines.push('  host = String(host || "").toLowerCase();');
-  lines.push('  if (isBypassed(host)) return "DIRECT";');
+  lines.push('  var action = policyAction(host);');
+  lines.push('  if (isBypassed(host) || action === "direct") return "DIRECT";');
   lines.push('  for (var i = 0; i < rules.length; i++) {');
   lines.push('    if (matchPattern(url, rules[i].pattern)) {');
   lines.push('      return rules[i].proxy;');
   lines.push('    }');
   lines.push('  }');
-  lines.push('  if (sharedProxyString && matchesShared(host, sharedProxy)) return sharedProxyString;');
+  lines.push('  if (sharedProxyString && (action === "proxy" || matchesShared(host, sharedProxy))) return sharedProxyString;');
   lines.push('  return "DIRECT";');
   lines.push('}');
   return lines.join('\n');
@@ -1279,9 +1360,10 @@ function buildAutoPac(config, hosts) {
   lines.push('function FindProxyForURL(url, host) {');
   lines.push('  host = String(host || "").toLowerCase();');
   lines.push('  if (!host) return "DIRECT";');
-  lines.push('  if (isBypassed(host)) return "DIRECT";');
+  lines.push('  var action = policyAction(host);');
+  lines.push('  if (isBypassed(host) || action === "direct") return "DIRECT";');
   lines.push('  if (matchesDomain(host, alwaysProxy)) return proxyString;');
-  lines.push('  if (matchesShared(host, sharedProxy)) return proxyString;');
+  lines.push('  if (action === "proxy" || matchesShared(host, sharedProxy)) return proxyString;');
   lines.push('  for (var i = 0; i < proxyHosts.length; i++) {');
   lines.push('    var h = String(proxyHosts[i]).toLowerCase();');
   lines.push('    if (host === h) return proxyString;');
@@ -1294,6 +1376,7 @@ function buildAutoPac(config, hosts) {
 
 /* ---------- 应用代理 ---------- */
 async function applyAutoProxyLocked(config, extraHost) {
+  if (JSON.stringify(await getConfig()) !== JSON.stringify(config)) return;
   const af = config.autoFallback || {};
 
   if (!isValidProxy(af.proxy)) {
@@ -1302,6 +1385,15 @@ async function applyAutoProxyLocked(config, extraHost) {
     return;
   }
 
+  for (const [host, at] of failover.activatedAt) {
+    if (Date.now() - at < 30 * 60 * 1000) continue;
+    failover.hosts.delete(host);
+    failover.activatedAt.delete(host);
+    acknowledged.delete(host);
+    eventIds.delete(host);
+    schedulePersist();
+  }
+  if (!failover.hosts.size) await chrome.alarms.clear("expireFailover");
   const hosts = new Set(failover.hosts);
   // 所有“正在探测”的 host 也要临时纳入 PAC，否则并发探测时后写的会覆盖先写的
   for (const h of failover.probing) hosts.add(h);
@@ -1310,7 +1402,7 @@ async function applyAutoProxyLocked(config, extraHost) {
   const always = normalizeDomainList(af.alwaysProxy);
 
   // 没有临时接管的站点、没有“始终代理”域名、也没有同步来的 proxy 规则时才真正直连
-  if (list.length === 0 && always.length === 0 && ruleShare.proxy.length === 0) {
+  if (list.length === 0 && always.length === 0 && ruleShare.proxy.length === 0 && !ruleShare.policy?.length) {
     await setProxyValue({ mode: "direct" }, "direct");
     scheduleBadgeRefresh();
     return;
@@ -1490,7 +1582,7 @@ function buildProbeCandidates(failedUrl, host) {
 
   const list = [origin + "/"];
   if (parsed) {
-    const copy = new URL(parsed.href);
+    const copy = new URL(parsed.origin + parsed.pathname);
     copy.hash = "";
     list.push(copy.href);
   }
@@ -1626,6 +1718,8 @@ function clearFailoverHost(host, includeSubdomains) {
   const h = String(host || "").toLowerCase();
   for (const p of [...failover.hosts]) {
     if (h === p || (includeSubdomains && h.length > p.length && h.endsWith("." + p))) {
+      acknowledged.delete(p);
+      eventIds.delete(p);
       failover.hosts.delete(p);
       failover.activatedAt.delete(p);
       failover.verifiedAt.delete(p);
@@ -1679,14 +1773,19 @@ function scheduleRuleShareReport() {
   if (ruleShareReportTimer) return;
   ruleShareReportTimer = setTimeout(() => {
     ruleShareReportTimer = null;
-    syncRuleShare({ reason: "direct-failure" }).catch(() => {});
+    syncRuleShare({ reason: "direct-failure", force: true }).catch(() => {});
   }, 800);
 }
 
 async function activateFailover(tabId, url, host, config, opts = {}) {
   const af = config.autoFallback || {};
+  if (JSON.stringify(await getConfig()) !== JSON.stringify(config) || isBypassed(host, config.bypassList)) return;
+  if (opts.manual) acknowledged.add(host);
+  else acknowledged.delete(host);
+  eventIds.delete(host);
   failover.hosts.add(host);
   failover.activatedAt.set(host, Date.now());
+  if (!await chrome.alarms.get("expireFailover")) await chrome.alarms.create("expireFailover", {periodInMinutes: 5});
   failover.cooldowns.delete(host);
   failover.verifiedAt.delete(host);
   schedulePersist();
@@ -1695,7 +1794,7 @@ async function activateFailover(tabId, url, host, config, opts = {}) {
   if (tabId != null) setTabState(tabId, "proxied", host, url);
   scheduleBadgeRefresh();
   notifyPopup();
-  scheduleRuleShareReport();
+  if (!opts.manual) scheduleRuleShareReport();
   if (opts.reload) {
     await reloadTabForHost(tabId, url, host, af, { fromTimeout: !!opts.fromTimeout });
   } else if (opts.fromSubresource) {
@@ -1896,6 +1995,7 @@ async function probeAndFailover(tabId, failedUrl, host, opts = {}) {
 
   if (ok) {
     await activateFailover(tabId, failedUrl, host, config, {
+      manual: !!opts.force,
       reload: opts.reload,
       fromTimeout: opts.fromTimeout,
       fromSubresource: opts.fromSubresource
@@ -2334,6 +2434,9 @@ async function verifyDirectResponse(details) {
   if (failover.probing.has(host) || failover.verifying.has(host)) return;
   if ((failover.cooldowns.get(host) || 0) > Date.now()) return;
 
+  if (details.method && details.method !== "GET") return;
+  if (parsed.search || parsed.username || parsed.password) return;
+  if (details.statusCode >= 200 && details.statusCode < 300 && !af.verifySuccessfulPages) return;
   // TTL 内已经复核为直连可用就复用结果；服务端 5xx 例外，需要重新对照
   if (isDirectVerified(host) && !(Number(details.statusCode) >= 500)) return;
 
@@ -2543,6 +2646,12 @@ chrome.runtime.onStartup.addListener(async () => {
 
 chrome.storage.onChanged.addListener((changes, area) => {
   if (area === "local" && changes.config) {
+    const {oldValue, newValue} = changes.config;
+    if (oldValue?.ruleShare?.url && oldValue.ruleShare.url !== newValue?.ruleShare?.url) {
+      // 域名上报只属于原服务器。
+      for (const host of failover.hosts) acknowledged.add(host);
+      schedulePersist();
+    }
     // 配置变了，旧的“直连已复核”结论不再可信，重新复核
     failover.verifiedAt.clear();
     applyProxy().catch(e => console.warn("[Proxy] 配置变更后应用失败:", e));
@@ -2552,6 +2661,10 @@ chrome.storage.onChanged.addListener((changes, area) => {
 
 try {
   chrome.alarms.onAlarm.addListener(alarm => {
+    if (alarm?.name === "expireFailover") {
+      applyProxy().catch(console.warn);
+      return;
+    }
     if (!alarm || alarm.name !== RULE_SHARE_ALARM) return;
     // 每分钟的定时拉取是“必须尝试”的；force 只跳过几秒内的重复去重
     syncRuleShare({ reason: "alarm", force: true }).catch(e => {
@@ -2822,7 +2935,14 @@ try {
       }
       chrome.storage.local.get("config").then(({ config }) => {
         const auth = config && config.auth;
-        if (auth && auth.username) {
+        const targets = config?.mode === "auto_fallback"
+          ? (config.autoFallback?.enabled === false ? [] : [config.autoFallback?.proxy])
+          : config?.mode === "fixed_servers" ? [config.rules?.find(r => r.enabled)?.proxy]
+          : config?.mode === "pac_script" ? [...config.rules.filter(r => r.enabled).map(r => r.proxy), resolveSharedProxy(config)] : [];
+        const allowed = config?.enabled && targets.some(p => p && details.challenger &&
+          p.host.toLowerCase() === details.challenger.host.toLowerCase() &&
+          Number(p.port) === Number(details.challenger.port));
+        if (allowed && auth && auth.username) {
           callback({ authCredentials: { username: auth.username, password: auth.password } });
         } else {
           callback({});

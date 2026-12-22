@@ -105,7 +105,10 @@
       <label>主机</label>
       <input type="text" id="afHost" class="grow" placeholder="127.0.0.1" />
       <label>端口</label>
-      <input type="number" id="afPort" class="w90" placeholder="1080" />
+      <input type="number" id="afPort" class="w90" placeholder="1081" /> <small>本机后端建议使用 1081 强制代理，1080 为智能分流。</small>
+    </div>
+    <div class="row">
+      <label><input type="checkbox" id="verifySuccessfulPages" />复核成功页面（可识别返回 200 的拦截页，会增加请求量）</label>
     </div>
     <div class="row">
       <label>探测超时</label>
@@ -132,13 +135,13 @@
     </div>
     <div class="hint">
       开启后不再等 Chrome 自己的 TCP 超时（被静默丢包的地址实测要 75 秒）：页面导航超过阈值还没收到任何响应，
-      扩展会先确认本机仍能上网（请求国内地址），再探测 VPN，成功就立刻重载该页面走代理。<br />
+      扩展会先确认本机仍能上网（依次检查多个站点），再探测 VPN，成功就立刻重载该页面走代理。<br />
       <b>页面主文档走 VPN 之后，页面里的资源域名（图片、脚本、媒体、XHR）也会用同一阈值快速纳入代理</b>，
       必要时自动刷新一次，把卡住的资源重新取回来。<br />
       建议 1000~2000 毫秒。设得太小可能把“只是加载慢”的正常站点也切到 VPN。
     </div>
     <div class="hint">
-      只有 VPN 实测成功的站点才会出现在下面的“本次会话临时代理”列表里；移除或重启浏览器后恢复直连。
+      只有 VPN 实测成功的站点才会出现在下面的“本次会话临时代理”列表里；约 30 分钟后解除临时接管，之后按最新规则分流。
     </div>
   </div>
 
@@ -169,12 +172,12 @@
       <code>{ "type": "...", "value": "..." }</code>；type 支持
       <code>domain</code>（精确域名）、<code>domain-suffix</code>（域名及子域名）、
       <code>domain-keyword</code>（域名关键字）、<code>ip-cidr</code>（IPv4 / IPv6 网段）。<br />
-      <b>只同步后台的代理规则</b>：后台学习/手动配置的直连规则和绕过列表都不会同步（<code>direct</code> 恒为空）。
+      <b>新版后端同步代理、手动直连及绕过规则</b>。自动学习的直连规则不会强制浏览器直连。
       同步来的代理规则会与已有规则合并，不会覆盖本地配置，命中后走上面的 <b>VPN 代理</b>。
       其余域名先尝试直连；直连连接失败、TLS 重置、导航超时，或直连响应和代理响应明显不一致（拦截页 / 假直连成功）时，
       先用 VPN 实测，成功后仅本次会话临时走 VPN，并把失败域名上报给后端，<b>不再在扩展本地学习分流规则</b>。
       在「智能按需」和「PAC 脚本」模式下生效。<br />
-      匹配优先级：本地绕过列表 → 本地代理规则 → 引用规则的代理部分 → 直连。<br />
+      匹配优先级：本地绕过和后端明确直连 → 本地代理规则 → 引用规则的代理部分 → 直连。<br />
       地址为空、接口返回格式无效或请求报错时不会同步（保留上次成功同步的规则）；清空地址会移除已同步的规则。
     </div>
     <div class="share-preview" id="ruleSharePreview"></div>

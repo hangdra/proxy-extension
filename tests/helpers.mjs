@@ -309,7 +309,7 @@ export function baseConfig(overrides = {}) {
 const OPTION_IDS = [
   "toast",
   "modeSelect", "autoEnabled",
-  "afScheme", "afHost", "afPort", "afTimeout", "afReloads", "afCooldown", "afSubdomains",
+  "afScheme", "afHost", "afPort", "verifySuccessfulPages", "afTimeout", "afReloads", "afCooldown", "afSubdomains",
   "fastEnabled", "fastTimeout", "alwaysProxy",
   "ruleShareUrl", "ruleShareStatus", "ruleSharePreview", "btnRuleShareSync",
   "smartHostList", "btnClearHosts",

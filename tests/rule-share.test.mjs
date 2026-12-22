@@ -299,6 +299,9 @@ test("rule share request reports hosts the browser failed to reach directly", as
     captured.headers["X-Client-Proxy-Hosts"],
     "avatars.githubusercontent.com,camo.githubusercontent.com"
   );
+  assert.ok(captured.headers["X-Client-Event-Ids"]);
+  await bg.syncRuleShare({ url: SHARE_URL, force: true });
+  assert.equal(captured.headers["X-Client-Proxy-Hosts"], undefined);
 });
 
 test("invalid or failed responses never replace the last good proxy rules", async () => {
@@ -551,4 +554,31 @@ test("shared direct rules from an old backend cannot block direct-failure tempor
   const res = await bg.probeAndFailover(1, "https://b111.net/", "b111.net", { reload: false });
   assert.equal(res.ok, true);
   assert.equal(bg.failover.hosts.has("b111.net"), true);
+});
+
+test("v2 uses header auth, ordered manual direct exceptions, POST and conditional GET", async () => {
+  const requests = [];
+  const { bg } = await loadBackground({
+    config: baseConfig({ruleShare: {url: SHARE_URL}}),
+    fetchImpl: async (url, opts) => {
+      requests.push([url, opts.method, {...opts.headers}]);
+      if (opts.method === "POST") return jsonResponse({ok:true});
+      if (opts.headers["If-None-Match"]) return new Response(null, {status:304});
+      const proxy = {type:"domain-suffix", value:"example.org"};
+      return new Response(JSON.stringify({version:2, proxy:[proxy], policy:[
+        {type:"domain", value:"local.example.org", direct:true}, proxy
+      ]}), {headers:{ETag:'"v2"'}});
+    }
+  });
+  await bg.syncRuleShare({force:true});
+  const pac = bg.buildAutoPac(await bg.getConfig(), []);
+  assert.equal(findProxy(pac, "https://local.example.org/"), "DIRECT");
+  assert.notEqual(findProxy(pac, "https://other.example.org/"), "DIRECT");
+  bg.failover.hosts.add("failed.example");
+  const result = await bg.syncRuleShare({force:true});
+  assert.equal(result.unchanged, true);
+  assert.equal(requests.at(-2)[0], "http://localhost:8080/api/client/events");
+  assert.equal(requests.at(-2)[1], "POST");
+  assert.equal(requests.at(-1)[2]["X-Share-Token"], "test");
+  assert.equal(requests.at(-1)[2]["X-Client-Proxy-Hosts"], undefined);
 });
