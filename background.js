@@ -379,15 +379,15 @@ function formatIPv6(groups) {
   return left + "::" + right;
 }
 
-function ipv6GroupsInCidr(groups, netGroups, bits) {
+function ipv6GroupsInCidr(groups, rule, bits) {
   for (let i = 0; i < 8; i++) {
     const groupBits = bits - i * 16;
     if (groupBits <= 0) return true;
     if (groupBits >= 16) {
-      if (groups[i] !== netGroups[i]) return false;
+      if (groups[i] !== rule[i + 2]) return false;
     } else {
       const mask = (0xFFFF << (16 - groupBits)) & 0xFFFF;
-      if ((groups[i] & mask) !== (netGroups[i] & mask)) return false;
+      if ((groups[i] & mask) !== (rule[i + 2] & mask)) return false;
     }
   }
   return true;
@@ -524,55 +524,54 @@ function setCompiledShareRules() {
   ruleShare.proxy = ruleShare.rules.proxy.map(compileShareRule).filter(Boolean);
 }
 
-/* host 是否命中编译后的规则表 */
-function matchesSharedHost(host, list) {
-  if (!host) return false;
-  const h = String(host).toLowerCase();
-  let v6groups = null;
-  let v6parsed = false;
-
-  for (const r of list || []) {
-    if (r[0] === "d") {
-      if (h === r[1]) return true;
-    } else if (r[0] === "s") {
-      if (h === r[1] || (h.length > r[1].length && h.endsWith("." + r[1]))) return true;
-    } else if (r[0] === "k") {
-      if (h.indexOf(r[1]) >= 0) return true;
-    } else if (r[0] === "i") {
-      const ip = ipv4ToInt(h);
-      if (ip == null) continue;
-      const mask = r[2] === 0 ? 0 : (0xFFFFFFFF << (32 - r[2])) >>> 0;
-      if (((ip & mask) >>> 0) === ((r[1] & mask) >>> 0)) return true;
-    } else if (r[0] === "i6") {
-      if (!v6parsed) {
-        v6groups = parseIPv6ToGroups(h);
-        v6parsed = true;
-      }
-      if (v6groups && ipv6GroupsInCidr(v6groups, r.slice(2), r[1])) return true;
-    }
+/* 每次查找只解析一次各地址族，null 也表示已解析，不能跨 host 复用。 */
+function matchesSharedRule(h, r, parsed) {
+  if (r[0] === "d") return h === r[1];
+  if (r[0] === "s") return h === r[1] || (h.length > r[1].length && h.endsWith("." + r[1]));
+  if (r[0] === "k") return h.indexOf(r[1]) >= 0;
+  if (r[0] === "i") {
+    if (parsed.v4 === undefined) parsed.v4 = ipv4ToInt(h);
+    if (parsed.v4 === null) return false;
+    const mask = r[2] === 0 ? 0 : (0xFFFFFFFF << (32 - r[2])) >>> 0;
+    return (parsed.v4 & mask) === (r[1] & mask);
+  }
+  if (r[0] === "i6") {
+    if (parsed.v6 === undefined) parsed.v6 = parseIPv6ToGroups(h);
+    return !!parsed.v6 && ipv6GroupsInCidr(parsed.v6, r, r[1]);
   }
   return false;
 }
 
-function policyAction(host) {
+function matchesSharedHost(host, list, parsed = {}) {
+  if (!host) return false;
+  const h = String(host).toLowerCase();
+  for (const r of list || []) {
+    if (matchesSharedRule(h, r, parsed)) return true;
+  }
+  return false;
+}
+
+function policyAction(host, parsed = {}) {
+  const h = String(host || "").toLowerCase();
   for (const [matcher, action] of ruleShare.policy || []) {
-    if (!matcher || matchesSharedHost(host, [matcher])) return action;
+    if (!matcher || (h && matchesSharedRule(h, matcher, parsed))) return action;
   }
   return "";
 }
 
 function isSharedProxiedHost(host) {
-  const action = policyAction(host);
+  const parsed = {};
+  const action = policyAction(host, parsed);
   if (action) return action === "proxy";
-  return matchesSharedHost(host, ruleShare.proxy);
+  return matchesSharedHost(host, ruleShare.proxy, parsed);
 }
 
 /* 生成 PAC 里使用的共享规则匹配函数（两个 PAC 共用） */
 function appendSharedPacFunctions(lines) {
   lines.push("var policy = " + JSON.stringify(ruleShare.policy || []) + ";");
-  lines.push("function policyAction(host) {");
+  lines.push("function policyAction(host, parsed) {");
   lines.push("  for (var i=0; i<policy.length; i++) {");
-  lines.push("    if (!policy[i][0] || matchesShared(host,[policy[i][0]])) return policy[i][1];");
+  lines.push("    if (!policy[i][0] || matchesSharedRule(host, policy[i][0], parsed)) return policy[i][1];");
   lines.push("  } return '';");
   lines.push("}");
   lines.push('function ipToInt(host) {');
@@ -623,37 +622,34 @@ function appendSharedPacFunctions(lines) {
   lines.push('    var gb = bits - i * 16;');
   lines.push('    if (gb <= 0) return true;');
   lines.push('    if (gb >= 16) {');
-  lines.push('      if (groups[i] !== net[i]) return false;');
+  lines.push('      if (groups[i] !== net[i + 2]) return false;');
   lines.push('    } else {');
   lines.push('      var mask = (65535 << (16 - gb)) & 65535;');
-  lines.push('      if ((groups[i] & mask) !== (net[i] & mask)) return false;');
+  lines.push('      if ((groups[i] & mask) !== (net[i + 2] & mask)) return false;');
   lines.push('    }');
   lines.push('  }');
   lines.push('  return true;');
   lines.push('}');
   lines.push('');
-  lines.push('function matchesShared(host, list) {');
-  lines.push('  var v6 = null;');
-  lines.push('  var v6parsed = false;');
+  lines.push('function matchesSharedRule(host, r, parsed) {');
+  lines.push('  if (r[0] === "d") return host === r[1];');
+  lines.push('  if (r[0] === "s") return host === r[1] || (host.length > r[1].length && host.slice(-(r[1].length + 1)) === "." + r[1]);');
+  lines.push('  if (r[0] === "k") return host.indexOf(r[1]) >= 0;');
+  lines.push('  if (r[0] === "i") {');
+  lines.push('    if (parsed.v4 === undefined) parsed.v4 = ipToInt(host);');
+  lines.push('    if (parsed.v4 < 0) return false;');
+  lines.push('    var pow = Math.pow(2, 32 - r[2]);');
+  lines.push('    return Math.floor(parsed.v4 / pow) === Math.floor(r[1] / pow);');
+  lines.push('  }');
+  lines.push('  if (r[0] === "i6") {');
+  lines.push('    if (parsed.v6 === undefined) parsed.v6 = ipv6ToGroups(host);');
+  lines.push('    return parsed.v6 && ipv6InCidr(parsed.v6, r[1], r);');
+  lines.push('  }');
+  lines.push('  return false;');
+  lines.push('}');
+  lines.push('function matchesShared(host, list, parsed) {');
   lines.push('  for (var i = 0; i < list.length; i++) {');
-  lines.push('    var r = list[i];');
-  lines.push('    if (r[0] === "d") {');
-  lines.push('      if (host === r[1]) return true;');
-  lines.push('    } else if (r[0] === "s") {');
-  lines.push('      if (host === r[1]) return true;');
-  lines.push('      if (host.length > r[1].length && host.slice(-(r[1].length + 1)) === "." + r[1]) return true;');
-  lines.push('    } else if (r[0] === "k") {');
-  lines.push('      if (host.indexOf(r[1]) >= 0) return true;');
-  lines.push('    } else if (r[0] === "i") {');
-  lines.push('      var ip = ipToInt(host);');
-  lines.push('      if (ip < 0) continue;');
-  lines.push('      var bits = r[2];');
-  lines.push('      var pow = Math.pow(2, 32 - bits);');
-  lines.push('      if (Math.floor(ip / pow) === Math.floor(r[1] / pow)) return true;');
-  lines.push('    } else if (r[0] === "i6") {');
-  lines.push('      if (!v6parsed) { v6 = ipv6ToGroups(host); v6parsed = true; }');
-  lines.push('      if (v6 && ipv6InCidr(v6, r[1], r.slice(2))) return true;');
-  lines.push('    }');
+  lines.push('    if (matchesSharedRule(host, list[i], parsed)) return true;');
   lines.push('  }');
   lines.push('  return false;');
   lines.push('}');
@@ -1331,14 +1327,15 @@ function buildRulePac(config) {
   lines.push('');
   lines.push('function FindProxyForURL(url, host) {');
   lines.push('  host = String(host || "").toLowerCase();');
-  lines.push('  var action = policyAction(host);');
+  lines.push('  var parsed = {};');
+  lines.push('  var action = policyAction(host, parsed);');
   lines.push('  if (isBypassed(host) || action === "direct") return "DIRECT";');
   lines.push('  for (var i = 0; i < rules.length; i++) {');
   lines.push('    if (matchPattern(url, rules[i].pattern)) {');
   lines.push('      return rules[i].proxy;');
   lines.push('    }');
   lines.push('  }');
-  lines.push('  if (sharedProxyString && (action === "proxy" || matchesShared(host, sharedProxy))) return sharedProxyString;');
+  lines.push('  if (sharedProxyString && (action === "proxy" || matchesShared(host, sharedProxy, parsed))) return sharedProxyString;');
   lines.push('  return "DIRECT";');
   lines.push('}');
   return lines.join('\n');
@@ -1392,10 +1389,11 @@ function buildAutoPac(config, hosts) {
   lines.push('function FindProxyForURL(url, host) {');
   lines.push('  host = String(host || "").toLowerCase();');
   lines.push('  if (!host) return "DIRECT";');
-  lines.push('  var action = policyAction(host);');
+  lines.push('  var parsed = {};');
+  lines.push('  var action = policyAction(host, parsed);');
   lines.push('  if (isBypassed(host) || action === "direct") return "DIRECT";');
   lines.push('  if (matchesDomain(host, alwaysProxy)) return proxyString;');
-  lines.push('  if (action === "proxy" || matchesShared(host, sharedProxy)) return proxyString;');
+  lines.push('  if (action === "proxy" || matchesShared(host, sharedProxy, parsed)) return proxyString;');
   lines.push('  for (var i = 0; i < proxyHosts.length; i++) {');
   lines.push('    var h = String(proxyHosts[i]).toLowerCase();');
   lines.push('    if (host === h) return proxyString;');

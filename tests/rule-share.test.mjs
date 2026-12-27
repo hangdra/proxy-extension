@@ -606,3 +606,29 @@ test("legacy URL is migrated and backend status uses a separate credential", asy
   const status = await mock.sendMessage({type:"backendStatus",tabId:1});
   assert.equal(status.recent.node,"always.example");
 });
+
+test("both PAC modes reuse address parsing across ordered rules and fallback per request", async () => {
+  const config = baseConfig();
+  const { bg } = await loadBackground({config});
+  const v4 = ["i", bg.ipv4ToInt("10.0.0.0"), 8];
+  const v6 = ["i6", 32, 0x2001, 0xdb8, 0, 0, 0, 0, 0, 0];
+  bg.ruleShare.policy = [[v4, "direct"], [v4, "proxy"], [v6, "proxy"], [v6, "direct"]];
+  bg.ruleShare.proxy = [v4, v6, ["s", "example.org"]];
+  for (const pac of [bg.buildAutoPac(config, []), bg.buildRulePac(config)]) {
+    const route = new Function(pac + `
+      var old4 = ipToInt, old6 = ipv6ToGroups, count4, count6;
+      ipToInt = function(h) { count4++; return old4(h); };
+      ipv6ToGroups = function(h) { count6++; return old6(h); };
+      return function(host) {
+        count4 = count6 = 0;
+        return [FindProxyForURL("https://" + host, host), count4, count6];
+      };
+    `)();
+    assert.deepEqual(route("a.example.org"), ["PROXY 127.0.0.1:7890", 1, 1]);
+    assert.deepEqual(route("10.2.3.4"), ["DIRECT", 1, 0]);
+    assert.deepEqual(route("2001:db8::1"), ["PROXY 127.0.0.1:7890", 1, 1]);
+    assert.deepEqual(route("other.example"), ["DIRECT", 1, 1]);
+  }
+  assert.equal(bg.matchesSharedHost("2001:db8::1", [v4, v6]), true);
+  assert.equal(bg.matchesSharedHost("2001:db9::1", [v4, v6]), false);
+});
